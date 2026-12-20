@@ -1,0 +1,30 @@
+# Python virtual environment (recreate with: uv sync)
+.venv/
+
+# Secrets: real environment files are never committed. The template stays tracked.
+.env
+.env.*
+!.env.example
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Test, lint and type-check caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Logs (local server output can contain request details)
+*.log
+
+# Build output
+build/
+dist/
+*.egg-info/
+
+# OS files
+.DS_Store

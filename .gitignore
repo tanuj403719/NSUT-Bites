@@ -1,0 +1,11 @@
+# Personal editor settings (.vscode/settings.json holds local database connection details)
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+
+# Secrets anywhere in the repository (backend/.gitignore has the backend-specific rules)
+.env
+.env.*
+!.env.example
