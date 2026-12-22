@@ -26,6 +26,15 @@ class Settings(BaseSettings):
     # an in-memory Swiggy connection may live. Restarting the backend always needs a reconnect.
     SWIGGY_OAUTH_CALLBACK_PORT: int = 8765
     SWIGGY_SESSION_LIFETIME_MINUTES: int = 120
+    # Performance (Task 09A). Reuse ONE open MCP session per connected student instead of opening a new
+    # one (plus a tool list) for every request. False restores the old one-session-per-request behaviour.
+    SWIGGY_REUSE_MCP_SESSIONS: bool = True
+    # A reused session that sits unused this long is closed (by its own owner task); the next request reopens.
+    SWIGGY_MCP_SESSION_IDLE_SECONDS: float = Field(default=300.0, gt=0)
+    # How long ONLY the chosen Swiggy address id may be reused for menus and order history. 0 turns it off.
+    SWIGGY_ADDRESS_CACHE_SECONDS: float = Field(default=300.0, ge=0)
+    # When True, Swiggy step timings (milliseconds and step names only, never data) are logged and kept in memory.
+    SWIGGY_TIMING_LOGS: bool = False
 
     # Campus Finds. The fingerprint secret has no default on purpose: it must come from .env.
     # It is used to make HMAC fingerprints of purchases, so raw Swiggy order ids are never stored.

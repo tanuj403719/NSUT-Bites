@@ -1643,3 +1643,121 @@ The design documents are `frontend/design_system.md`, `frontend/frontend_plan.md
 - **Up to 10 dishes per section:** Swiggy's menu tool sends at most 10 dishes per section and offers no way to fetch the rest. The page now says so instead of looking complete.
 - **Menu prices are still labelled "as listed",** although the live evidence shows whole rupees for this tool. Swiggy's docs don't state the unit.
 - **Search dish ratings:** `search_menu` dish ratings use the same reader and now also accept numeric text. Search replies weren't re-inspected live in this task.
+
+## Task 09A - Targeted MCP Performance Optimization
+
+### 1. Task Given
+- **Request:** make Swiggy MCP calls faster without breaking the working prototype (deadline tonight).
+- **Backend steps:**
+  - measure each step;
+  - reuse one MCP session per connected student (extending `SwiggyConnectionManager`, with a correct task lifecycle);
+  - keep the tool list for the session's life;
+  - cache **only** the address id for a short time.
+- **Frontend steps:**
+  - pass the abort signal;
+  - never retry cancelled requests;
+  - clear Swiggy-derived caches when the connection changes;
+  - fix the Repeat-3 timeout mismatch.
+- **Constraints:** add a discovery cache only if profiling justifies it; no Redis, no new tools, no carts, orders or payments, no commits.
+
+### 2. Problems Found (confirmed in code)
+- **A new session per request:** every food request built a new MCP client (`authorized_client()`), so each one paid for HTTP setup, the MCP `initialize` handshake and a `tools/list` call before the real tool.
+- **An extra address call:** menus and order history called `get_addresses` every time.
+- **Timeout mismatch:** the frontend's global 45 s timeout was shorter than the backend's 90 s Repeat-3 verification limit, so a slow but valid verification looked like a failure.
+- **Stale caches:** disconnecting Swiggy refreshed only `["swiggy"]` queries, so restaurant, menu and dish results from the old connection stayed cached.
+- **SDK constraint (checked in `mcp` 1.30.0):** a failed HTTP request inside a session cancels the task that **opened** the session, and the real cause (for example a 401) only appears while closing. So a session must be opened and closed by one owner task, never closed by an unrelated request.
+
+### 3. Work Completed
+- **`persistent_session.py` (new):** `PersistentMcpSession` gives each connected student one long-lived session.
+  - **Owner task:** one background task opens it, waits, and is the **only** task that closes it, in the same task, as the SDK requires.
+  - **Requests:** these only send calls through it. Each call also watches the owner, so if the connection breaks the request gets the owner's real reason at once instead of waiting for its timeout.
+  - **Idle cleanup:** after `SWIGGY_MCP_SESSION_IDLE_SECONDS` (default 300) unused, the owner closes the session; the next request reopens it.
+- **`connection_manager.py` (extended, no second manager):**
+  - **On each connection:** `UserConnection` now holds the student's `mcp_session`, plus **only** `address_id` and its timestamp.
+  - **`use_client()`:** keeps the existing per-user lock, connection id and order-reference isolation.
+  - **`call_shared()`:**
+    - retries a read-only call **once** on a fresh session if a *reused* session turned out stale;
+    - never retries a fresh session's failure;
+    - reports the real cause (for example an expired login) instead of retrying.
+  - **When sessions close:** on disconnect, expiry, shutdown, and if the request is cancelled mid-open (no orphans). Expiry also drops the cached address id.
+  - **Lock wait** is timed.
+- **`client.py`:**
+  - The tool list is kept for the client's life, so one `tools/list` per session. The allow-list check still runs before every call, and SDK validation is unchanged.
+  - Shared clients never close themselves on a failed call.
+  - Errors now keep the HTTP status (and a numeric `Retry-After`) in the safe log message.
+  - Timing points added.
+- **`adapter.py`:**
+  - Menus and order history use the connection's cached address id while fresh (`SWIGGY_ADDRESS_CACHE_SECONDS`, default 300; 0 = off).
+  - If Swiggy rejects a cached id, it is forgotten, `get_addresses` is asked again, and the call is retried once.
+  - Address text and phone numbers are never kept or logged.
+  - The Task 08A fix stays: `addressId` is always sent, coordinates never.
+- **`timing.py` (new):** records step names and milliseconds only, when `SWIGGY_TIMING_LOGS=true`.
+- **Settings** (`config.py`, `.env.example`): `SWIGGY_REUSE_MCP_SESSIONS` (set to `false` to restore the old one-session-per-request behaviour), `SWIGGY_MCP_SESSION_IDLE_SECONDS`, `SWIGGY_ADDRESS_CACHE_SECONDS` and `SWIGGY_TIMING_LOGS`.
+- **Frontend:**
+  - `discoveryService.ts` passes TanStack Query's `AbortSignal` to Axios. `RestaurantsPage` and `RestaurantMenuPage` hand it over.
+  - `queryRetry.ts` never retries a cancelled request.
+  - `utils/swiggyCache.ts` and `useSwiggyStatus.ts` remove cached orders, order details, restaurant searches, menus and dish searches on connect, disconnect, and any connected ↔ not-connected change (for example expiry). Logout already clears everything, so private answers can't cross accounts.
+  - `campusFindService.ts`: only `createFind` and `verifyFind` (the two calls that verify) use a 100 s timeout; every other request keeps 45 s.
+  - The design is unchanged, and search is still on submit only.
+- **Step 6, backend discovery cache:** **not added.**
+  - The frontend already caches discovery for 2 minutes.
+  - Measured warm-path time is dominated by Swiggy's own tool time (search 1565 ms, menu 840 ms), which only a cache of identical repeated queries would remove.
+  - Such a cache would risk showing stale open/closed or availability data, for little benefit in this prototype.
+
+### 4. Problems Faced
+- **Swiggy refused new sessions:** during the first live measurement, after two successful requests in the old mode (each opening a new session), Swiggy refused every further new session for that account within about 120 ms.
+  - An unauthenticated probe still got the normal 401, so the computer wasn't blocked.
+  - The exact HTTP status wasn't logged, because the old error mapping hid it. Now fixed.
+  - This is consistent with a limit on creating sessions too quickly, which the old per-request design triggers easily.
+- **Logins timed out:** three login attempts timed out or failed before measuring. I wrongly said a link lasts 10 minutes; it lasts 5 (`DEFAULT_ATTEMPT_TTL_SECONDS = 300`). My script also didn't print the failure reason. Both fixed.
+- **Script bug:** the concurrency part passed `params` positionally (`TypeError`). Fixed.
+
+### 5. Solutions
+- **Owner-task design:** a dedicated owner task per session, with requests watching the owner, so no request ever closes a session it didn't open.
+- **Easy rollback:** behaviour flags allow switching off quickly before the demo, with no code change.
+- **Gentler measurement:** the new mode runs first (one session), requests are spaced 2 s apart, and the run stops at the first refusal.
+
+### 6. Measured Results (live Swiggy, read-only, real API stack in-process)
+- **Before, the old path** (one run, n = 1 each; values are real and not averaged):
+
+  | Request | Total | `initialize` | `tools/list` | `get_addresses` | Swiggy tool |
+  |---|---|---|---|---|---|
+  | Search | 1963 ms | 140 ms | 234 ms | n/a | `search_restaurants` 1565 ms |
+  | Menu | 1279 ms | 139 ms | 195 ms | 96 ms | `get_restaurant_menu` 840 ms |
+
+- **Lock wait:** 0 ms for sequential requests.
+- **After, the new path:** **not yet measured live.** Swiggy refused new sessions, and the next login attempt failed before measuring.
+- **Expected warm-request saving** (arithmetic from the measured parts above; **not** a measured after-result): a warm request skips `initialize` and `tools/list`, plus `get_addresses` for menus and orders.
+  - **Menu:** about 430 ms of 1279 ms (about 34%).
+  - **Search:** about 374 ms of 1963 ms (about 19%).
+- **Cold requests:** still pay the full setup cost once per session (or after 5 minutes idle).
+
+### 7. Testing Results
+- **Backend:** **544 passed** (527 before + 17 new in `tests/test_swiggy_session_reuse.py`). The new tests cover:
+  - one session reused across requests, and opened and closed by the same owner task (never by a request);
+  - `tools/list` once per session with the real client code, while the allow-list still blocks `place_food_order`;
+  - five concurrent requests sharing one session, one at a time;
+  - a cancelled request leaving the session usable;
+  - idle close and reopen;
+  - a stale reused session retried once, and a fresh-session failure not retried;
+  - the owner's real failure (401) reaching a waiting request in under 2 s;
+  - expiry and disconnect closing the session and forgetting the address id;
+  - two students isolated (sessions, address ids, tokens);
+  - address-cache expiry, and 0 = off;
+  - the reuse switch off restoring one client per request;
+  - through the API: one session plus one `get_addresses` for three menus; cache expiry; a rejected cached address refreshed; disconnect clearing everything.
+  - All existing Campus Finds, Drops, auth, discovery and order tests still pass.
+- **Frontend:** type check pass, ESLint 0 problems, **Vitest 27/27** (4 new: cancellation not retried, abort signal passed, Swiggy caches cleared while others are kept, verification-only timeout), build pass (main chunk 521.8 KB).
+
+### 8. Manual Testing Instructions
+1. Restart the backend so it runs the new code. In-memory Swiggy connections are lost, so connect again on the Swiggy page. Optionally set `SWIGGY_TIMING_LOGS=true` to see step timings in the server log.
+2. Open several restaurant menus. In the log, the first request shows `session_open`, `list_tools` and `tool:get_addresses`; later ones show `session_reused` and `address_cache_hit`, then only `tool:get_restaurant_menu`.
+3. Disconnect on the Swiggy page. Restaurants and menus refetch, with nothing from the old connection.
+4. Leave a menu page while it's loading. The request is cancelled and not retried.
+5. Rollback for the demo if anything misbehaves: `SWIGGY_REUSE_MCP_SESSIONS=false` (and optionally `SWIGGY_ADDRESS_CACHE_SECONDS=0`), then restart.
+
+### 9. Current Limitations
+- **Live after-numbers are still pending** (see section 6).
+- **Swiggy's session-creation limit is unknown.** The new log message will show its HTTP status next time.
+- **Sessions are in memory,** for one backend worker only, as before.
+- **No backend discovery cache** (see the step 6 decision).

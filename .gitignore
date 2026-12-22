@@ -9,3 +9,18 @@
 .env
 .env.*
 !.env.example
+
+# Claude Code: personal permission settings stay on this computer.
+# The shared design skills in .claude/skills/ ARE tracked on purpose.
+.claude/settings.local.json
+
+# Python bytecode anywhere (for example the design skills' helper scripts in .claude/skills/)
+__pycache__/
+*.py[cod]
+
+# Node dependencies anywhere (frontend/.gitignore has the frontend-specific rules)
+node_modules/
+
+# Logs anywhere (local server output can contain request details)
+*.log
+npm-debug.log*

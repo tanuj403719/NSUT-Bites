@@ -38,7 +38,7 @@ function Category({ category, level = 2 }: { category: MenuCategoryResponse; lev
 export function RestaurantMenuPage() {
   const { restaurantId = "" } = useParams();
   const [page, setPage] = useState(1);
-  const menu = useQuery({ queryKey: queryKeys.restaurantMenu(restaurantId, page), queryFn: () => getRestaurantMenu(restaurantId, page), staleTime: 2 * 60_000 });
+  const menu = useQuery({ queryKey: queryKeys.restaurantMenu(restaurantId, page), queryFn: ({ signal }) => getRestaurantMenu(restaurantId, page, signal), staleTime: 2 * 60_000 });
 
   if (menu.isPending) return <div className="space-y-4"><Skeleton className="h-40 w-full rounded-[var(--radius-card)]" /><Skeleton className="h-72 w-full rounded-[var(--radius-card)]" /></div>;
   if (menu.isError) return <ErrorState error={toApiError(menu.error)} onRetry={() => void menu.refetch()} />;

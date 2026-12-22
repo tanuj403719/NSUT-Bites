@@ -4,12 +4,12 @@ React 19 + TypeScript + Vite + Tailwind v4. Design docs: `design_system.md`, `fr
 
 ## Run (development)
 
-1. Start the backend first (from `../backend`), for example the live-mode server on port 8001.
+1. Start the backend first (from `../backend`): `uv run uvicorn app.main:app --port 8000` (its live/mock mode comes from `backend/.env`).
 2. In this folder:
    - `npm install` (only the first time);
    - `npm run dev`;
    - open http://localhost:5173.
-   - The dev server forwards `/api` to `NSUT_API_TARGET` (default `http://localhost:8001`). To use the mock-mode backend instead, put `NSUT_API_TARGET=http://localhost:8000` in a `.env.local`.
+   - The dev server forwards `/api` to `NSUT_API_TARGET` (default `http://localhost:8000`, the project's backend). To use a backend on another port, put `NSUT_API_TARGET=http://localhost:<port>` in a `.env.local`.
    - Settings are described in `.env.example`. Nothing there is secret.
 
 ## Checks

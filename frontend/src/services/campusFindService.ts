@@ -32,15 +32,22 @@ export async function getMyFinds(): Promise<CampusFindMineResponse> {
   return (await apiClient.get<CampusFindMineResponse>("/campus-finds/me")).data;
 }
 
+// The backend lets ONE Repeat-3 verification run for up to 90 seconds (VERIFICATION_TIME_LIMIT_SECONDS in
+// repeat_purchase_service.py), so only the two calls that verify wait that long plus a 10-second margin.
+// Every other request keeps the normal 45-second timeout from apiClient.ts.
+export const VERIFICATION_REQUEST_TIMEOUT_MS = 100_000;
+
 // POST /campus-finds: shares a review of one dish from one of the student's own delivered orders.
 // Only ids, the dish name from the order, rating, review and consent are sent: never prices or counts.
+// It verifies the purchase on Swiggy, so it uses the longer verification timeout.
 export async function createFind(body: CampusFindCreate): Promise<CampusFindActionResponse> {
-  return (await apiClient.post<CampusFindActionResponse>("/campus-finds", body)).data;
+  return (await apiClient.post<CampusFindActionResponse>("/campus-finds", body, { timeout: VERIFICATION_REQUEST_TIMEOUT_MS })).data;
 }
 
 // POST /campus-finds/{id}/verify: asks the backend to check the student's orders again (has a cooldown).
+// Uses the longer verification timeout, like createFind.
 export async function verifyFind(findId: string): Promise<CampusFindActionResponse> {
-  return (await apiClient.post<CampusFindActionResponse>(`/campus-finds/${findId}/verify`)).data;
+  return (await apiClient.post<CampusFindActionResponse>(`/campus-finds/${findId}/verify`, undefined, { timeout: VERIFICATION_REQUEST_TIMEOUT_MS })).data;
 }
 
 // PATCH /campus-finds/{id}: edits the rating and/or review text.

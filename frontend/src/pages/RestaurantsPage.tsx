@@ -28,7 +28,7 @@ export function RestaurantsPage() {
 
   const restaurants = useInfiniteQuery({
     queryKey: queryKeys.restaurantSearch(submitted),
-    queryFn: ({ pageParam }) => searchRestaurants(submitted, pageParam),
+    queryFn: ({ pageParam, signal }) => searchRestaurants(submitted, pageParam, signal),
     initialPageParam: 0,
     getNextPageParam: (last) => (last.has_more && last.next_offset !== null && last.next_offset !== undefined ? last.next_offset : undefined),
     enabled: mode === "restaurants" && submitted.length > 0,
@@ -36,7 +36,7 @@ export function RestaurantsPage() {
   });
   const dishes = useQuery({
     queryKey: queryKeys.dishSearch(submitted, vegOnly),
-    queryFn: () => searchDishes(submitted, vegOnly),
+    queryFn: ({ signal }) => searchDishes(submitted, vegOnly, signal),
     enabled: mode === "dishes" && submitted.length > 0,
     staleTime: 2 * 60_000,
   });

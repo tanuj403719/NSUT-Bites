@@ -8,7 +8,7 @@ import { defineConfig, loadEnv } from "vite";
 // used by the dev server's proxy and never bundled into browser code). Browser code always calls "/api/...".
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), "");
-  const apiTarget = env.NSUT_API_TARGET || "http://localhost:8001";
+  const apiTarget = env.NSUT_API_TARGET || "http://localhost:8000";
   return {
     plugins: [react(), tailwindcss()],
     resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },

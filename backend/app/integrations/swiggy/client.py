@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from contextlib import AsyncExitStack
 from datetime import timedelta
 from typing import Any
@@ -20,6 +21,7 @@ from app.exceptions.swiggy_exceptions import (
     SwiggyToolNotAllowedError,
     SwiggyUnavailableError,
 )
+from app.integrations.swiggy import timing
 
 # Only these read-only tools may ever be called.
 # Cart, order-placement, payment, coupon and address-changing tools are deliberately NOT in these lists.
@@ -113,7 +115,11 @@ def translate_error(error: BaseException) -> Exception:
                 return SwiggyAuthRequiredError("Swiggy requires a valid access token")
             if status == 504:
                 return SwiggyTimeoutError("Swiggy did not respond in time")
-            return SwiggyUnavailableError("Swiggy is unavailable")
+            # Keep the HTTP status (and a numeric Retry-After, if any) in our message so the server log shows
+            # WHY, for example a rate limit (429). Only numbers are kept; never headers' other values or bodies.
+            retry_after = leaf.response.headers.get("retry-after", "")
+            wait_hint = f", retry after {retry_after}s" if retry_after.isdigit() else ""
+            return SwiggyUnavailableError(f"Swiggy is unavailable (HTTP {status}{wait_hint})")
         if isinstance(leaf, McpError):
             code = getattr(leaf.error, "code", None)
             text = str(getattr(leaf.error, "message", ""))
@@ -148,6 +154,12 @@ class SwiggyMcpClient:
         self._exit_stack = AsyncExitStack()
         self._session: ClientSession | None = None
         self._available_tools: set[str] | None = None
+        # False when this client is a SHARED session owned by a background task (see persistent_session.py):
+        # then a failed tool call must not close the connection itself, because only the owner task that
+        # opened it may close it. The owner closes it instead.
+        self.close_on_failure = True
+        # The error (if any) raised while the connection was closed. It often holds the real cause of a failure.
+        self.last_close_error: BaseException | None = None
 
     # Opens the connection and initializes the MCP session when entering "async with".
     async def __aenter__(self) -> "SwiggyMcpClient":
@@ -158,10 +170,11 @@ class SwiggyMcpClient:
     async def __aexit__(self, *exc_info: object) -> None:
         await self.close()
 
-    # Connects to Swiggy and runs the MCP "initialize" handshake.
+    # Connects to Swiggy and runs the MCP "initialize" handshake (timed as "mcp_initialize").
     async def initialize(self) -> None:
         # With no token we send no Authorization header (a "guest" attempt); Swiggy decides.
         headers = {"Authorization": f"Bearer {self._access_token}"} if self._access_token else None
+        started = time.perf_counter()
         try:
             async with asyncio.timeout(self._timeout_seconds):
                 read_stream, write_stream, _ = await self._exit_stack.enter_async_context(
@@ -182,20 +195,25 @@ class SwiggyMcpClient:
                 )
                 await self._session.initialize()
         except BaseException as error:
-            raise await self._failure(error) from None
+            raise await self._failure(error) from None  # initialize always runs in the opening task, so it may close
+        timing.record("mcp_initialize", started)
 
     # Asks Swiggy which tools exist (these are the tools this user may use) and remembers the names.
+    # The names are kept for this client's whole life, so a reused session asks only once (timed as "list_tools").
     async def list_tools(self) -> list[str]:
         session = self._require_session()
+        started = time.perf_counter()
         try:
             async with asyncio.timeout(self._timeout_seconds):
                 result = await session.list_tools()
         except BaseException as error:
-            raise await self._failure(error) from None
+            raise await self._failure(error, may_close=self.close_on_failure) from None
+        timing.record("list_tools", started)
         self._available_tools = {tool.name for tool in result.tools}
         return sorted(self._available_tools)
 
     # Calls one allowed read-only tool and returns its machine-readable result (structuredContent).
+    # The allow-list check comes first, before any network call (timed as "tool:<name>").
     async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if tool_name not in ALLOWED_TOOLS:
             raise SwiggyToolNotAllowedError(f"Tool '{tool_name}' is not an allowed read-only tool")
@@ -204,6 +222,7 @@ class SwiggyMcpClient:
             await self.list_tools()
         if tool_name not in (self._available_tools or set()):
             raise SwiggyUnavailableError(f"Swiggy does not offer the tool '{tool_name}' for this connection")
+        started = time.perf_counter()
         try:
             async with asyncio.timeout(self._timeout_seconds):
                 result = await session.call_tool(
@@ -212,7 +231,8 @@ class SwiggyMcpClient:
                     read_timeout_seconds=timedelta(seconds=self._timeout_seconds),
                 )
         except BaseException as error:
-            raise await self._failure(error) from None
+            raise await self._failure(error, may_close=self.close_on_failure) from None
+        timing.record(f"tool:{tool_name}", started)
         return self._read_result(result, allow_plain_text=tool_name in PLAIN_TEXT_TOOLS)
 
     # Closes the session and the HTTP connection. Safe to call more than once.
@@ -220,6 +240,7 @@ class SwiggyMcpClient:
         await self._close_and_collect_error()
 
     # Closes everything and returns any error raised while closing (instead of raising it).
+    # The error is also kept in last_close_error, so the owner of a shared session can report the real cause.
     async def _close_and_collect_error(self) -> BaseException | None:
         collected: BaseException | None = None
         try:
@@ -227,12 +248,20 @@ class SwiggyMcpClient:
         except BaseException as error:
             collected = error
         self._session = None
+        if collected is not None:
+            self.last_close_error = collected
         return collected
 
-    # Handles a failed operation: closes the connection and returns our own error to raise.
+    # Handles a failed operation and returns our own error to raise.
     # The SDK often reports a failed HTTP request as a plain cancellation; the real cause
     # (for example "401 Unauthorized") is only raised while closing, so we read it from there.
-    async def _failure(self, error: BaseException) -> BaseException:
+    # With may_close=False (a shared session) nothing is closed here: a cancellation is passed on unchanged
+    # (it came from outside, because the transport belongs to the owner task), and any other error is translated.
+    async def _failure(self, error: BaseException, may_close: bool = True) -> BaseException:
+        if not may_close:
+            if isinstance(error, (KeyboardInterrupt, asyncio.CancelledError)):
+                return error
+            return translate_error(error)
         close_error = await self._close_and_collect_error()
         if isinstance(error, KeyboardInterrupt):
             return error

@@ -9,8 +9,8 @@ from app.exceptions.swiggy_exceptions import (
     SwiggyConnectionRequiredError,
     SwiggyConnectNotAllowedError,
 )
-from app.integrations.swiggy.client import SwiggyMcpClient
 from app.integrations.swiggy.connection_manager import (
+    ConnectionClient,
     ConnectionStatus,
     SwiggyConnectionManager,
     connection_manager,
@@ -83,15 +83,15 @@ class SwiggyService:
         async with self._manager.use_provider(user_id) as provider:
             yield provider
 
-    # Opens an MCP client for this student's food queries. It never starts a browser login:
-    # if Swiggy rejects the saved login, the connection is marked expired and the student must reconnect.
+    # Gives this student's food queries their MCP access (their reused session, or a one-request client
+    # when SWIGGY_REUSE_MCP_SESSIONS is off), together with their short-lived cached address id.
+    # It never starts a browser login: if Swiggy rejects the saved login, the connection is marked
+    # expired (which also closes the reused session) and the student must reconnect.
     @asynccontextmanager
-    async def authorized_client(self, user_id: uuid.UUID) -> AsyncIterator[SwiggyMcpClient]:
-        async with self.get_authorized_provider(user_id) as provider:
-            client = self._manager.build_client(provider, settings.SWIGGY_MCP_TIMEOUT_SECONDS)
-            try:
-                async with client:
-                    yield client
-            except (SwiggyAuthorizationError, SwiggyAuthRequiredError):
-                self._manager.mark_expired(user_id)
-                raise SwiggyConnectionRequiredError("Swiggy connection expired") from None
+    async def authorized_client(self, user_id: uuid.UUID) -> AsyncIterator[ConnectionClient]:
+        try:
+            async with self._manager.use_client(user_id) as client:
+                yield client
+        except (SwiggyAuthorizationError, SwiggyAuthRequiredError):
+            self._manager.mark_expired(user_id)
+            raise SwiggyConnectionRequiredError("Swiggy connection expired") from None

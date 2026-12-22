@@ -5,8 +5,9 @@ from contextlib import AbstractAsyncContextManager
 from typing import Any
 
 from app.exceptions.swiggy_exceptions import SwiggyInvalidResponseError
-from app.exceptions.swiggy_exceptions import SwiggyNoAddressError
-from app.integrations.swiggy.client import PLAIN_TEXT_KEY, SwiggyMcpClient, _mask_shape, _text_outline
+from app.exceptions.swiggy_exceptions import SwiggyNoAddressError, SwiggyToolError
+from app.integrations.swiggy import timing
+from app.integrations.swiggy.client import PLAIN_TEXT_KEY, _mask_shape, _text_outline
 from app.integrations.swiggy.order_models import (
     ProviderOrderDetails,
     ProviderOrderItem,
@@ -365,9 +366,10 @@ def _to_order_item(raw: Any) -> ProviderOrderItem:
 
 # Talks to the real Swiggy Food MCP server and turns its answers into our own response objects.
 class SwiggyFoodAdapter:
-    # Takes a function that opens a fresh MCP client (as an async context manager), so every
-    # request opens and closes its own connection. Live mode passes the student's own authorized client.
-    def __init__(self, client_factory: Callable[[], AbstractAsyncContextManager[SwiggyMcpClient]]) -> None:
+    # Takes a function that gives MCP access for one request (as an async context manager). Live mode
+    # passes the student's own authorized access: their reused session (Task 09A) or a one-request client.
+    # Anything with "call_tool" works; the optional address-cache methods are used when present.
+    def __init__(self, client_factory: Callable[[], AbstractAsyncContextManager[Any]]) -> None:
         self._client_factory = client_factory
 
     # Opens a connection, calls one read-only tool, and closes the connection again.
@@ -395,25 +397,49 @@ class SwiggyFoodAdapter:
             next_offset=_opt_int(data.get("nextOffset")),
         )
 
-    # Asks Swiggy for the student's saved addresses and returns ONLY the chosen address id
-    # (Swiggy's own default first). Address text, phone numbers and everything else are thrown away here.
+    # Returns the student's saved address id and whether it came from the short-lived cache.
+    # The connection's cached id is used while fresh (Task 09A); otherwise get_addresses is asked and ONLY
+    # the chosen id (Swiggy's own default first) is kept. Address text and phone numbers are thrown away here.
     @staticmethod
-    async def _saved_address_id(client: SwiggyMcpClient) -> str:
-        return _pick_address_id(_unwrap(await client.call_tool("get_addresses", {})))
+    async def _saved_address_id(client: Any, use_cache: bool = True) -> tuple[str, bool]:
+        cached = client.cached_address_id() if use_cache and hasattr(client, "cached_address_id") else None
+        if cached:
+            timing.note("address_cache_hit")
+            return cached, True
+        address_id = _pick_address_id(_unwrap(await client.call_tool("get_addresses", {})))
+        if hasattr(client, "remember_address_id"):
+            client.remember_address_id(address_id)
+        return address_id, False
+
+    # Calls a tool that needs the student's address id. If Swiggy rejects a CACHED id (its error mentions
+    # the address), the cached id is forgotten, the current address id is read again, and the call is tried once more.
+    async def _call_with_address(
+        self, client: Any, tool_name: str, arguments_for: Callable[[str], dict[str, Any]]
+    ) -> dict[str, Any]:
+        address_id, from_cache = await self._saved_address_id(client)
+        try:
+            return _unwrap(await client.call_tool(tool_name, arguments_for(address_id)))
+        except SwiggyToolError as error:
+            if not from_cache or "address" not in str(error).lower():
+                raise
+            client.forget_address_id()
+            timing.note("cached_address_rejected")
+            fresh_id, _ = await self._saved_address_id(client, use_cache=False)
+            return _unwrap(await client.call_tool(tool_name, arguments_for(fresh_id)))
 
     # Gets one page of a restaurant's menu with the "get_restaurant_menu" tool.
     # The live tool REQUIRES "addressId" and does not accept latitude/longitude (confirmed from the tool's
-    # published inputSchema and its "addressId is required" error), so we first read the student's saved
-    # address id and then ask for the menu in the same session. The coordinates are not sent to Swiggy.
+    # published inputSchema and its "addressId is required" error), so the student's saved address id is
+    # used (cached for a short while when possible). The coordinates are not sent to Swiggy.
     async def get_restaurant_menu(
         self, restaurant_id: str, latitude: float, longitude: float, page: int, page_size: int
     ) -> RestaurantMenuResponse:
         async with self._client_factory() as client:
-            address_id = await self._saved_address_id(client)
-            data = _unwrap(await client.call_tool(
+            data = await self._call_with_address(
+                client,
                 "get_restaurant_menu",
-                {"restaurantId": restaurant_id, "addressId": address_id, "page": page, "pageSize": page_size},
-            ))
+                lambda address_id: {"restaurantId": restaurant_id, "addressId": address_id, "page": page, "pageSize": page_size},
+            )
         return RestaurantMenuResponse(
             data_source=LIVE_SOURCE,
             restaurant=_to_restaurant(data.get("restaurant")),
@@ -449,11 +475,13 @@ class SwiggyFoodAdapter:
     # Tells callers this adapter returns real Swiggy data.
     data_source = LIVE_SOURCE
 
-    # Gets the student's recent orders: finds an address id first (needed by Swiggy), then lists orders.
+    # Gets the student's recent orders: uses the address id (cached for a short while when possible,
+    # needed by Swiggy), then lists orders. Everything else about the addresses is discarded.
     async def get_order_history(self, limit: int) -> list[ProviderOrderSummary]:
         async with self._client_factory() as client:
-            address_id = await self._saved_address_id(client)  # everything else in the addresses is discarded
-            data = _unwrap(await client.call_tool("get_food_orders", {"addressId": address_id, "orderCount": limit}))
+            data = await self._call_with_address(
+                client, "get_food_orders", lambda address_id: {"addressId": address_id, "orderCount": limit}
+            )
         return [_to_order_summary(order) for order in _list_field(data, "orders")]
 
     # Gets one order's details (plain text or JSON) and keeps only safe fields (no address, phone, payment info).

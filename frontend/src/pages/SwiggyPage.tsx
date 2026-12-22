@@ -13,6 +13,7 @@ import { queryKeys } from "@/config/queryKeys";
 import { useSwiggyStatus } from "@/hooks/useSwiggyStatus";
 import { disconnectSwiggy, startSwiggyConnection } from "@/services/swiggyService";
 import { toApiError } from "@/utils/errors";
+import { clearSwiggyDataCaches } from "@/utils/swiggyCache";
 
 const MAX_WAIT_SECONDS = 300;
 
@@ -57,6 +58,7 @@ export function SwiggyPage() {
       toast.success(result.message);
       setConfirmDisconnect(false);
       setAttempt(null);
+      clearSwiggyDataCaches(queryClient); // orders, menus and searches from this connection are gone too
       void queryClient.invalidateQueries({ queryKey: ["swiggy"] });
     },
     onError: (error) => toast.error(toApiError(error).message),
@@ -69,12 +71,13 @@ export function SwiggyPage() {
     return () => window.clearTimeout(timer);
   }, [attempt]);
 
-  // Tells the student once when this attempt connected, and refreshes their order list.
+  // Tells the student once when this attempt connected, and drops anything cached from an earlier connection
+  // (orders, menus, searches), so everything is fetched again with the new connection.
   useEffect(() => {
     if (freshState === "connected" && !notified.current) {
       notified.current = true;
       toast.success("Swiggy connected.");
-      void queryClient.invalidateQueries({ queryKey: queryKeys.ordersAll });
+      clearSwiggyDataCaches(queryClient);
     }
   }, [freshState, queryClient]);
 
