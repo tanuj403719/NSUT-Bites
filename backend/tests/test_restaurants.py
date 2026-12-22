@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import uuid
 from types import SimpleNamespace
 from typing import Any
@@ -25,6 +26,11 @@ from app.services.restaurant_service import RestaurantService
 
 PASSWORD = "correct-horse-battery-staple"
 LOCATION = {"latitude": 28.6, "longitude": 77.0}  # test values only
+# A fictional get_addresses answer in the live shape (Swiggy's default address id is "addr-1").
+SAVED_ADDRESSES = {
+    "addresses": [{"id": "addr-1", "addressLine": "FICTIONAL STREET 1", "phoneNumber": "0000000000"}],
+    "resolution": {"defaultAddressId": "addr-1"},
+}
 
 
 # Registers and logs in a test user, and returns Authorization headers.
@@ -47,10 +53,14 @@ def mock_mode(monkeypatch: pytest.MonkeyPatch) -> None:
 
 # A pretend MCP client: it records calls and returns a prepared answer (or raises a prepared error).
 class FakeClient:
-    # Creates the fake with the payload to return and an optional error to raise.
-    def __init__(self, payload: dict | None = None, error: Exception | None = None) -> None:
+    # Creates the fake with the payload to return, an optional error to raise, and optional per-tool
+    # answers ("answers" wins over "payload" for the tools it names; a value may also be an exception).
+    def __init__(
+        self, payload: dict | None = None, error: Exception | None = None, answers: dict[str, Any] | None = None
+    ) -> None:
         self.payload = payload
         self.error = error
+        self.answers = answers or {}
         self.calls: list[tuple[str, dict]] = []
 
     async def __aenter__(self) -> "FakeClient":
@@ -59,12 +69,15 @@ class FakeClient:
     async def __aexit__(self, *exc_info: object) -> None:
         return None
 
-    # Records the call, then returns the payload or raises the error.
+    # Records the call, then returns the prepared answer or raises the prepared error.
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict:
         self.calls.append((name, arguments))
         if self.error:
             raise self.error
-        return self.payload or {}
+        answer = self.answers.get(name, self.payload or {})
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
 
 # Builds a service whose live adapter uses the given fake client.
@@ -169,17 +182,23 @@ def test_live_search_maps_fields_and_arguments(client, auth_headers) -> None:
     assert fake.calls == [("search_restaurants", {"query": "thali", "latitude": 28.6, "longitude": 77.0, "offset": 0})]
 
 
-# Menu and dish tools are called with the documented argument names.
+# Menu and dish tools are called with the argument names from Swiggy's live tool definitions.
 def test_live_menu_and_dish_arguments(client, auth_headers) -> None:
-    fake = FakeClient({"data": {"restaurant": {"id": "9", "name": "R", "isOpen": True},
-                                "categories": [{"title": "Main", "items": [{"id": "i1", "name": "Dish", "price": 120}]}],
-                                "page": 1, "pageSize": 5, "totalCategories": 1, "hasMore": False}})
+    fake = FakeClient(answers={
+        "get_addresses": SAVED_ADDRESSES,
+        "get_restaurant_menu": {"data": {"restaurant": {"id": "9", "name": "R", "isOpen": True},
+                                         "categories": [{"title": "Main", "items": [{"id": "i1", "name": "Dish", "price": 120}]}],
+                                         "page": 1, "pageSize": 5, "totalCategories": 1, "hasMore": False}},
+    })
     use_fake(fake)
     menu = client.get("/api/v1/restaurants/9/menu", params={**LOCATION, "page": 1, "page_size": 5}, headers=auth_headers)
     assert menu.status_code == 200
     assert menu.json()["restaurant"]["availability_status"] == "OPEN"
     assert menu.json()["categories"][0]["items"][0]["menu_item_id"] == "i1"
-    assert fake.calls[0] == ("get_restaurant_menu", {"restaurantId": "9", "latitude": 28.6, "longitude": 77.0, "page": 1, "pageSize": 5})
+    assert fake.calls == [
+        ("get_addresses", {}),
+        ("get_restaurant_menu", {"restaurantId": "9", "addressId": "addr-1", "page": 1, "pageSize": 5}),
+    ]
 
     fake2 = FakeClient({"data": {"items": [{"menu_item_id": "m1", "name": "Dosa", "price": 90, "inStock": 1,
                                             "restaurant_id": "9", "restaurant_name": "R"}], "totalItems": 1, "hasMore": False}})
@@ -252,6 +271,123 @@ def test_live_mode_uses_live_adapter(monkeypatch) -> None:
     monkeypatch.setattr(settings, "SWIGGY_MCP_MODE", "live")
     service = get_restaurant_service(SimpleNamespace(id=uuid.uuid4()))
     assert isinstance(service._adapter, SwiggyFoodAdapter)
+
+
+# ---------- Regression: live restaurant menu returned 502 ----------
+# Root cause (confirmed live): Swiggy's get_restaurant_menu REQUIRES "addressId" and has no latitude/longitude
+# inputs. We sent coordinates and no addressId, Swiggy answered isError=True ("addressId is required"), and
+# that became a 502.
+
+# Fictional values in the EXACT shape the live get_restaurant_menu returned: no "data" wrapper,
+# "deliveryTime" + "slaString", dish rating as text, inStock as 1 (or missing), at most 10 dishes per
+# section with totalItems / hasMoreItems, and sections that hold sub-sections instead of dishes.
+LIVE_MENU_PAYLOAD = {
+    "restaurant": {"id": "900001", "name": "Fixture Dhaba", "city": "Fixture City", "areaName": "Fixture Area",
+                   "cuisines": ["North Indian", "Chinese"], "avgRating": 4, "avgRatingString": "4.0",
+                   "totalRatingsString": "1K+ ratings", "costForTwoMessage": "₹200 for two", "isOpen": True,
+                   "deliveryTime": 20, "slaString": "15-20 MINS", "address": "Fixture Market",
+                   "imageUrl": "https://example.invalid/r.png"},
+    "categories": [
+        {"title": "Recommended", "totalItems": 20, "hasMoreItems": True, "items": [
+            {"id": "d1", "name": "Fixture Paneer Roll", "price": 129, "inStock": 1, "isVeg": True, "isBestseller": True,
+             "rating": "4.3", "hasVariants": False, "hasAddons": True, "description": "Fictional dish",
+             "imageUrl": "https://example.invalid/d1.png"},
+            {"id": "d2", "name": "Fixture Chai", "price": 30, "isVeg": True, "hasVariants": False, "hasAddons": False},
+        ]},
+        {"title": "Combos", "categoryId": "c2", "totalSubcategories": 1, "subcategories": [
+            {"title": "Meal Combos", "categoryId": "c2a", "totalItems": 1, "hasMoreItems": False, "items": [
+                {"id": "d3", "name": "Fixture Thali", "price": 199, "inStock": 1, "isVeg": True, "rating": "4.1",
+                 "hasVariants": False, "hasAddons": False}]},
+        ]},
+    ],
+    "totalCategories": 19, "page": 1, "pageSize": 5, "hasMore": True,
+}
+
+
+# A fake that follows Swiggy's LIVE rules for get_restaurant_menu (from its published inputSchema):
+# without addressId, or with latitude/longitude, it refuses exactly like the live server did.
+class StrictLiveMenuClient(FakeClient):
+    # Answers get_restaurant_menu only when called with the live argument names; other tools as prepared.
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict:
+        if name != "get_restaurant_menu":
+            return await super().call_tool(name, arguments)
+        self.calls.append((name, arguments))
+        if "addressId" not in arguments or {"latitude", "longitude"} & arguments.keys():
+            raise SwiggyToolError("Swiggy could not complete the request: addressId is required.")
+        return LIVE_MENU_PAYLOAD
+
+
+# The menu is asked for with the saved address id (and no coordinates), so the live tool accepts it.
+def test_live_menu_sends_address_id_not_coordinates(client, auth_headers) -> None:
+    fake = StrictLiveMenuClient(answers={"get_addresses": SAVED_ADDRESSES})
+    use_fake(fake)
+    response = client.get("/api/v1/restaurants/900001/menu", params={**LOCATION, "page": 2, "page_size": 5}, headers=auth_headers)
+    assert response.status_code == 200
+    assert [name for name, _ in fake.calls] == ["get_addresses", "get_restaurant_menu"]  # one session, address first
+    assert fake.calls[1][1] == {"restaurantId": "900001", "addressId": "addr-1", "page": 2, "pageSize": 5}
+
+
+# The real live menu shape is read fully: nested sections, text ratings, delivery minutes and partial sections.
+def test_live_menu_maps_real_live_shape(client, auth_headers) -> None:
+    use_fake(StrictLiveMenuClient(answers={"get_addresses": SAVED_ADDRESSES}))
+    response = client.get("/api/v1/restaurants/900001/menu", params=LOCATION, headers=auth_headers)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["data_source"] == "swiggy_live"
+    assert (body["page"], body["page_size"], body["total_categories"], body["has_more"]) == (1, 5, 19, True)
+    restaurant = body["restaurant"]
+    assert (restaurant["restaurant_id"], restaurant["availability_status"]) == ("900001", "OPEN")
+    assert (restaurant["rating"], restaurant["delivery_time_minutes"]) == (4.0, 20)
+    assert restaurant["total_ratings"] is None  # Swiggy only sent "1K+ ratings" text; no number is invented
+    first = body["categories"][0]
+    assert (first["total_items"], first["has_more_items"]) == (20, True)
+    roll, chai = first["items"]
+    assert (roll["menu_item_id"], roll["price"], roll["rating"], roll["in_stock"], roll["is_veg"]) == ("d1", 129, 4.3, True, True)
+    assert (chai["in_stock"], chai["rating"], chai["description"]) == (None, None, None)  # missing stays missing
+    combos = body["categories"][1]
+    assert combos["items"] == [] and combos["category_id"] == "c2"
+    assert combos["subcategories"][0]["items"][0]["name"] == "Fixture Thali"
+    # Nothing from the saved address (id, street, phone) leaks into the menu answer.
+    for private in ("addr-1", "FICTIONAL STREET", "0000000000"):
+        assert private not in response.text
+
+
+# A student with no saved Swiggy address gets a clear 409, and the menu tool is never called.
+def test_live_menu_without_saved_address(client, auth_headers) -> None:
+    fake = StrictLiveMenuClient(answers={"get_addresses": {"addresses": [], "resolution": {}}})
+    use_fake(fake)
+    response = client.get("/api/v1/restaurants/900001/menu", params=LOCATION, headers=auth_headers)
+    assert response.status_code == 409
+    assert "saved delivery address" in response.json()["detail"]
+    assert [name for name, _ in fake.calls] == ["get_addresses"]
+
+
+# When Swiggy refuses a menu request, the student gets an honest 502 message, and the server log names the
+# real error class so the next 502 can be diagnosed. Provider details never reach the API client.
+def test_live_menu_provider_rejection_is_logged(client, auth_headers, caplog) -> None:
+    use_fake(FakeClient(answers={"get_addresses": SAVED_ADDRESSES,
+                                 "get_restaurant_menu": SwiggyToolError("secret-detail")}))
+    with caplog.at_level(logging.WARNING, logger="uvicorn.error"):
+        response = client.get("/api/v1/restaurants/900001/menu", params=LOCATION, headers=auth_headers)
+    assert response.status_code == 502
+    assert response.json()["detail"] == "Swiggy could not complete this request"
+    assert "secret-detail" not in response.text
+    assert "Swiggy discovery request failed: SwiggyToolError" in caplog.text
+
+
+# The client reads Swiggy's real error envelope (isError + success:false + error.message + retryable) as a
+# tool error and keeps Swiggy's short reason for the server log.
+def test_client_reads_live_menu_error_envelope() -> None:
+    live_error = SimpleNamespace(
+        isError=True,
+        structuredContent={"success": False, "retryable": False, "error": {
+            "message": "addressId is required. Call get_addresses first to retrieve the user's saved addresses.",
+            "reportId": "ERR-FIXTURE-0001", "reportHint": "Fictional hint"}},
+        content=[SimpleNamespace(text="addressId is required.")],
+    )
+    session = fake_session(live_error, tools=("get_restaurant_menu",))
+    with pytest.raises(SwiggyToolError, match="addressId is required"):
+        asyncio.run(client_with_session(session).call_tool("get_restaurant_menu", {"restaurantId": "1"}))
 
 
 # ---------- MCP client ----------

@@ -61,11 +61,15 @@ class RestaurantSearchResponse(BaseModel):
 
 
 # A menu section (like "Biryani"). Some sections contain sub-sections.
+# Swiggy's live menu sends at most 10 dishes per section; total_items / has_more_items say when a section
+# has more dishes than were sent (the tool offers no way to fetch the rest), so clients can say so honestly.
 class MenuCategoryResponse(BaseModel):
     category_id: str | None = None
     title: str
     items: list[MenuItemResponse] = []
     subcategories: list["MenuCategoryResponse"] = []
+    total_items: int | None = None
+    has_more_items: bool | None = None
 
 
 # A restaurant together with one page of its menu (paging is over categories).

@@ -1332,3 +1332,314 @@ Use fictional local accounts and data only. Nothing here orders, pays or touches
 - Optional: other fair-split rules (for example, by order value), if wanted.
 - Frontend, notifications and automatic finalization.
 - **Not planned in this prototype:** real Swiggy ordering, payments, wallets and rewards.
+
+---
+
+## Task 08 - NSUT Bites Frontend
+
+### 1. Task Given
+- Build a polished, original, mobile-first frontend for NSUT Bites on top of the finished backend, using four design skills throughout.
+- Integrate the real APIs for both primary journeys:
+  - **Campus Finds:** login → connect Swiggy → previous orders → pick a dish → review → genuine Repeat-3 progress;
+  - **Campus Drops:** browse → join → choose food → confirm a simulated basket → delivery-share estimate;
+  - plus the operator journey.
+- Review it visually in a real browser, check accessibility and responsiveness, and document it.
+- **Never:** fake data on failures, prices or totals sent from the browser, real orders or payments, commits or pushes.
+
+### 2. Design Skills Used
+None of the four skills were installed at first. You approved installing them.
+
+**Installation.** The four repositories were cloned into a scratch folder:
+- `nextlevelbuilder/ui-ux-pro-max-skill` @ `08bf7cb6`;
+- `pbakaus/impeccable` @ `863e10a9`;
+- `emilkowalski/skills` @ `82d613b2`;
+- `vercel-labs/agent-skills` @ `18e8440f`.
+
+Each remote URL was checked, and the files were inspected for symlinks, executables, network calls and secret access. Only the skill folders were copied into the project's `.claude/skills/`:
+
+| Skill | Path | How it was used |
+|---|---|---|
+| UI UX Pro Max | `.claude/skills/ui-ux-pro-max/` (93 files) | Ran its local search script (no network, no secrets):<br>• `"food delivery student campus app" --design-system` gave "Vibrant & Block-based", an orange primary with **dark text on orange**, and a `#FFF7ED` ground;<br>• plus typography and UX (navigation) searches;<br>• its checklist was used in review. |
+| Impeccable | `.claude/skills/impeccable/` (64 files) | Read `SKILL.md` and the new-work, new-work-world, craft-floor and operate playbooks; wrote a direction contract (in `frontend/design_system.md`); applied the craft floor (no eyebrow labels, gradient text, glass, nested cards or side-stripe accents; contrast checks) and the Operate-mode rules. **Its launcher was NOT run** (see Problems). |
+| Emil Design Engineering | `.claude/skills/emil-design-eng/` | Easing tokens and durations; press scale (0.97); dialogs 220ms in / 160ms out from scale 0.96 (never 0); stamp landing only on a genuine server increase; helpful-vote icon pop; 140ms quantity-number slide; no page-load choreography; hover only on hover-capable devices; reduced motion (`MotionConfig reducedMotion="user"` plus a CSS fallback). |
+| Web Design Guidelines | `.claude/skills/web-design-guidelines/` | Bundled rules file (SHA-256 checked against the pinned value) used for the final review. The findings are in §8. |
+
+The skill repositories are **not** frontend dependencies.
+
+### 3. Design System Decisions
+The design documents are `frontend/design_system.md`, `frontend/frontend_plan.md` and `frontend/frontend_architecture.md`.
+
+- **Idea ("proof-first"):** every claim shows its receipt.
+  - A Campus Find carries a **punch card**, stamped once per verified delivered order (Repeat-3).
+  - A Campus Drop is a **pickup ticket** (notches and a tear line), with a **seat strip**: one dot per place and a separate "goal" marker.
+- **Colours** (contrast measured):
+  - warm white `#FFF8F0`, charcoal ink `#1F1A15`, action orange `#F76B15` **with ink text** (5.8:1);
+  - white on that orange is only 2.97:1, so it is banned;
+  - orange text `#B23A0A` (5.7:1); verified green `#1B6E45` and pending amber `#8A5300` on tints (both above 5.5:1).
+- **Type:**
+  - **Baloo 2** for headings (Ek Type, an Indian foundry; the voice of canteen signboards) and **Figtree** for all UI text and numbers (with tabular figures), both self-hosted.
+  - UI UX Pro Max's Playfair + Karla suggestion was replaced, because Impeccable lists Playfair as a training-data default and Operate mode prefers one workhorse sans.
+- **Images:**
+  - Campus Find cards have **no photos**: they're reviews of real dishes, and a stock photo would misrepresent them.
+  - Restaurants use only Swiggy's own `image_url`, with a typographic fallback.
+  - Seven licensed Wikimedia Commons photos (CC0, public domain, CC BY, CC BY-SA) illustrate **simulated** drop dishes and the auth and Home panels. They are always tagged "Illustrative photo", and credited in Profile → Image credits (`src/assets/food/credits.json`).
+  - Two biryani photos were rejected: one showed an egg and the other looked like meat, so neither honestly illustrates "Veg Biryani".
+
+### 4. Frontend Architecture
+- **Stack:** React 19, TypeScript 6 (strict), Vite 8, Tailwind v4, Radix primitives in the shadcn/ui pattern (`cn`, `cva`, `components/ui`), React Router 8, TanStack Query 5, Axios, Lucide, Motion 15, Sonner. No Zustand.
+- **Folders:** `src/{components/{ui,layout,feedback,authentication,campus-finds,campus-drops,swiggy,restaurants},pages,services,hooks,context,types,utils,config,styles,assets}`.
+- **Layers:** page → hook (TanStack Query) → service (the only place that knows URLs) → `apiClient` (Axios) → Vite proxy `/api` → FastAPI.
+- **The backend stays authoritative.** The frontend never calculates prices, shares, counts or eligibility. Its only local maths is the countdown *display* and the fixed ₹60 → ₹30 → ₹20 *hypothetical illustration*.
+- **Auth:** JWT in `sessionStorage` (this tab only). Expiry is handled two ways (a timer at `expires_in`, plus a 401 interceptor); both clear the token **and the whole query cache**. Route guards: protected, operator and guest.
+- **No backend changes and no CORS changes.** The Vite proxy target comes from `NSUT_API_TARGET`, which has no `VITE_` prefix, so it is never bundled. Public settings are in `frontend/.env.example`.
+- **Routes are lazy-loaded:** the main chunk dropped from 808 KB to 521 KB (166 KB gzipped).
+
+### 5. Pages Implemented
+| Page | Route | Highlights |
+|---|---|---|
+| Login, Register | `/login`, `/register` | Orange brand panel with an illustrative photo; password toggle; inline errors with focus on the first one; "campus not verified"; session-expired notice |
+| Home | `/` | Greeting with India time; campus chip; orange search band; Campus Finds and Campus Drops entry stubs; trending finds; drops still open for booking; Swiggy status and shortcuts |
+| Campus Finds | `/finds`, `/finds/:id` | Search, dish-price chips, rating chips, all 5 sorts, "Load more"; punch card; paid dish price vs whole-order price vs whole-order discount; helpful vote (hidden on your own finds) |
+| Share a find (wizard) | `/finds/new` | Order → dish → rating → review → consent → result with the backend's punch card; warns before leaving with typed text |
+| My Activity | `/activity` | Reviews (pending vs published: Check again with the 429 cooldown and retry time, edit, delete with confirmation) and joined drops |
+| Previous orders | `/orders` | Totals "as listed"; details; "Share as Campus Find"; an expired reference refreshes the list |
+| Swiggy connection | `/swiggy` | Opens Swiggy's own login; polls every 2s **only during an attempt**, stopping on connected, failed, expired or timeout; disconnect with confirmation |
+| Restaurants & dishes | `/restaurants`, `/restaurants/:id` | Search on submit; Live or Mock tag; cuisine chips; veg-only; prices "as listed" (unit unconfirmed) |
+| Campus Drops | `/drops`, `/drops/:id` | Pickup points (proposed prototype locations); tickets with a countdown and seat strip; join and leave; simulated menu with steppers; sticky basket bar; split illustration |
+| My Basket | `/drops/:id/basket` | Server lines and totals; provisional vs finalized estimate; confirm dialog with a required checkbox; remove; frozen bill after finalization |
+| Profile | `/profile` | Account facts, shortcuts, logout, image credits |
+| Operator dashboard | `/operator` | Pickup points; drops by status; create (India time sent as `+05:30`; fee typed in ₹ and sent as paise); add simulated dish; finalize; cancel (10–300 character reason) |
+
+### 6. API Integration
+- **Used, exactly as in OpenAPI:**
+  - auth register, login and `users/me`;
+  - Swiggy connect, status and DELETE connection;
+  - restaurants search and menu, menu search;
+  - Swiggy orders and order details;
+  - Campus Finds (feed, get, `me`, create, verify, PATCH, DELETE, helpful PUT and DELETE);
+  - pickup points;
+  - Campus Drops (list, `me`, get, create, join, leave, finalize, cancel);
+  - menu GET and POST; basket GET, PUT, confirm and DELETE.
+- **No endpoint was invented.**
+- **Requests carry only allowed fields.** A basket `PUT` sends only `{menu_item_id, quantity}`, and a unit test proves forged price fields are stripped. A review sends only `order_ref`, `item_id`, `dish_name`, `rating`, `review` and `share_confirmed`.
+- **Errors** are mapped by `utils/errors.ts`: network, expired session, Swiggy not connected or reconnect, timeout, conflict codes, 422 lists and 429 with `Retry-After`. Failures never fall back to fake data. Mock data always carries a **Mock data** tag.
+
+### 7. Problems Faced
+1. None of the four design skills were installed.
+2. Impeccable's launcher (`scripts/impeccable`) **downloads and runs a compiled program** from GitHub releases.
+3. The Wikimedia search API answered 429, then "search too busy".
+4. Newer library majors than expected (React Router 8, Motion 15, Vite 8, TypeScript 6, ESLint 10), and Lucide 1.x stores its icons in a different file layout.
+5. Zsh gotchas: `PIPESTATUS` doesn't exist in zsh, and a loop variable named `path` wiped out `PATH`.
+6. React Hooks v7 lint: setState inside effects (basket editor, Swiggy polling) and `Date.now()` during render (cooldown).
+7. Vite 8 refused a second dev server for the same project (a "command lock").
+8. End-to-end failures that were mistakes in my test script: no-wait visibility checks, a case-insensitive text match hitting two elements, and clicking screen-reader-only text.
+9. Visual review found:
+   - backend notes with field names or API paths shown to students (`target_participants…`, `GET /api/v1/…`, `item_price_paise…`);
+   - "Check again" offered on a mock review that can never verify;
+   - a hardcoded pickup-point list on Home;
+   - the toast covering the desktop navigation;
+   - 7px overflow at 360px (rating chips);
+   - the header wrapping at 768px;
+   - an "Open" pill shown next to "Booking closed";
+   - active controls and a wrong basket-bar label on a locked drop.
+10. The first bundle was 808 KB.
+
+### 8. Solutions
+1. Reported the missing skills and asked first. After your approval: cloned, verified, inspected, and installed only the skill folders.
+2. **Did not run the launcher.** Followed the skill's own "launcher unavailable" path: read the playbooks directly and did the review steps by hand (direction contract, real-browser captures, guideline review).
+3. Paced the requests, and switched to Commons *category* listings (not the search service).
+4. Checked every export and icon name before use.
+5. Used `$?` and renamed the variable to `page_path`.
+6. Rewrote the logic so screens are worked out from the data instead of copied into state; the cooldown only ticks inside a timer callback. Lint result: 0 problems.
+7. Used Vite's own `--bypass-lock` for the separate test server, after reading the log.
+8. Fixed the test script (proper waits, exact matching, clicking the visible star label); the app was correct.
+9. **Visual-review fixes:**
+   - the frontend's own student copy replaces those backend notes, and the discount is labelled "on that whole order";
+   - the Check again button is hidden for `MOCK_DATA_NOT_VERIFIABLE`;
+   - Home lists the real pickup points and only drops still open for booking;
+   - toasts are top-right on desktop and top-centre on phones;
+   - the rating chips scroll;
+   - the header navigation starts at 1024px (tablets use the tab bar);
+   - the pill follows `booking_open`;
+   - a closed menu becomes read-only ("×2 in your basket");
+   - the delivery share is labelled (provisional or finalized).
+
+   **Web Design Guidelines fixes:**
+   - image width and height;
+   - placeholder ellipses;
+   - `translate="no"` on the brand;
+   - `fetchpriority` on hero images;
+   - scroll padding for the sticky bars;
+   - an unsaved-review warning;
+   - `autoComplete="off"` on operator fields;
+   - no rubber-band scrolling for mouse users.
+
+   **Kept by choice:** sentence-case buttons (the guidelines prefer Title Case).
+10. Lazy routes brought the main chunk to 521 KB.
+
+### 9. Testing Results
+- **Type check** `npm run typecheck`: pass. **Lint** `npm run lint`: 0 problems. **Unit tests** (Vitest): **17 passed**. They cover:
+  - paise and rupee conversion;
+  - India time and `+05:30`;
+  - error mapping (401, Swiggy codes, 429 + `Retry-After`, 422, network, 504);
+  - the punch card using server values;
+  - the seat strip never calling the goal a minimum;
+  - a whole-order price never shown as the dish price;
+  - basket requests containing only ids and quantities.
+- **Production build** `npm run build`: pass. One Vite advisory remains: the main chunk is 521 KB, just over its 500 KB hint.
+- **Real-browser end-to-end** (installed Google Chrome via `playwright-core`; `frontend/scripts/e2e.mjs`):
+  - **25 of 25 checks passed, with 0 console or page errors**, after all fixes;
+  - run against an **isolated throwaway database** (`nsut_bites_ui_…`) and a **mock-mode** backend on port 8002, with fictional students and a fictional demo operator;
+  - both were deleted afterwards. Your `nsut_bites` was unchanged: users 2, campuses 1, pickup points 3, drops 0.
+  - **Covered:**
+    - protected-route redirect;
+    - operator creates a drop and adds 3 dishes;
+    - two students register, join, add food and confirm (shares ₹60 → ₹30);
+    - seat strip;
+    - Swiggy page;
+    - review wizard to the backend's real "pending, 0 of 3" answer (mock data can't verify);
+    - session expiry → login with an explanation;
+    - finalize after the real cutoff → "2 finalized baskets";
+    - frozen ₹30 share;
+    - no payment or order language.
+- **Not tested:**
+  - **live** Swiggy OAuth, live discovery, live orders, and genuine Repeat-3 verification, because they need your own Swiggy login (the run used mock mode);
+  - real touch devices (only a headless desktop Chrome at phone widths);
+  - screen-reader software (the accessibility structure was checked in code).
+- **No backend files were changed,** so the backend suite (522) was not re-run.
+
+### 10. Responsive Design Verification
+- **Widths and pages:**
+  - at 360, 390, 768, 1024 and 1440px: Home, Campus Finds, Campus Drops, drop detail, basket and My Activity;
+  - Operator at 390, 768, 1024 and 1440px;
+  - Login at 390 and 1440px.
+- **After the fixes:** 0px horizontal overflow on every capture, and 0 console errors.
+- **Each capture was opened and inspected.** The issues found are listed in §7.9 and fixed in §8.9.
+- **Caveat about full-page screenshots:** fixed bars (the tab bar and the basket bar) appear in the middle of full-page screenshots. That's a capture artefact, not a layout bug.
+
+### 11. How to Run
+1. Start the backend as usual. The live-mode server used during development was on port 8001; the mock-mode server is on 8000.
+2. Then:
+
+   ```
+   cd frontend
+   npm install      # first time only
+   npm run dev      # http://localhost:5173 (proxies /api to NSUT_API_TARGET, default http://localhost:8001)
+   ```
+
+   To use the mock-mode backend, create `frontend/.env.local` with `NSUT_API_TARGET=http://localhost:8000`.
+
+### 12. How to Demonstrate
+1. **Operator account (needs your approval; the password is chosen privately):**
+   `uv run python -m app.scripts.create_demo_operator --email demo-operator@example.com --i-approve`
+2. **Optional fictional drops and menus (needs your approval):** `uv run python -m app.scripts.seed_campus_drops --with-demo-drops`
+3. **Journey 2 (Campus Drops):**
+   - register two students at `/register`;
+   - as the operator, open `/operator` → Create drop (cutoff a few minutes ahead) → Menu → add dishes;
+   - as each student: Campus Drops → the ticket → Join → add dishes → View basket → Confirm simulated basket. The share changes ₹60 → ₹30.
+   - After the cutoff: operator → Finalize. The students see the frozen estimate.
+4. **Journey 1 (Campus Finds), with your real Swiggy account on the live backend:** Swiggy connection → Connect (log in on Swiggy's page) → Previous orders → a delivered order → Share as Campus Find → My Activity shows the punch card ("1 of 3 purchases verified" and so on), all from the backend.
+   - If no review is genuinely Repeat-3 verified yet, demonstrate the pending flow. Don't create fake published reviews.
+
+### 13. Current Limitations
+- **Live Swiggy flows were not tested by me** (they need your login). Mock-mode data is always tagged "Mock data".
+- **The campus label comes from frontend config** (`VITE_CAMPUS_LABEL`), because `/users/me` returns only `campus_id`. Campus membership is never verified.
+- **Swiggy amounts with an unconfirmed unit** (order totals, menu prices) are shown as listed, without ₹ conversion.
+- **Discovery searches from one approximate campus coordinate.**
+- **Operator menus are add-only,** because the backend has no edit or availability endpoint.
+- **The operator status filter isn't saved in the URL.**
+- **Buttons use sentence case,** a deliberate deviation from the guidelines' Title Case.
+- **The main JS chunk is still 521 KB** (166 KB gzipped).
+- **No real-device or screen-reader testing.**
+- **The Impeccable engine** (its detector, screenshot tool and finish-reviewer) wasn't used, because running it would mean executing a downloaded binary.
+
+### 14. Pending Work
+- Run the live Swiggy journeys with your own account, and record the results.
+- After your approval, create the demo operator (and optional demo drops) in the local database for the competition demo.
+- Optional:
+  - vendor chunk splitting;
+  - operator status filter in the URL;
+  - a Playwright CI job against a seeded throwaway database;
+  - real-device and screen-reader passes.
+- Not planned: real ordering, payments, rewards and delivery-partner assignment.
+
+## Task 08A - Fix Live Restaurant Menu API 502 Error
+
+### 1. Actual Root Cause
+- **Wrong arguments. It was not a parsing problem and not a Swiggy outage.** The backend called `get_restaurant_menu` with `restaurantId`, `latitude`, `longitude`, `page` and `pageSize`.
+- **The live tool's published `inputSchema` is different.** It **requires** `restaurantId` **and `addressId`**, and it has **no** `latitude`/`longitude` inputs. Only `search_restaurants` and `search_menu` accept coordinates, which is why search worked and menus didn't.
+- **What Swiggy answered:** `isError=True` with `structuredContent = {success: false, error: {message, reportId, reportHint}, retryable: false}`. The message was "addressId is required. Call get_addresses first to retrieve the user's saved addresses, then pass the selected addressId to this tool."
+- **Exact path to the 502:**
+  1. The MCP client raised `SwiggyToolError`.
+  2. The restaurant controller turned it into **502 "Swiggy returned an unusable response"**, a misleading message.
+  3. Nothing was logged, so the cause wasn't visible.
+- **Why the bug existed:** the menu code was written from the docs during Task 03, when live access wasn't yet possible, and was never run live.
+- **Confirmation:** confirmed live for all 4 failing restaurants (1449669, 649420, 655891, 35278).
+- **Retries:** the frontend retried every 5xx once, so each failed visit made 2 full Swiggy sessions. The log shows 6 requests for 3 visits.
+
+### 2. Work Completed
+- **Live inspection** with a one-off, read-only diagnostic script in a temporary folder, not in the repository:
+  - It logged in through Swiggy's official page (the student finished the login in their own browser) and read the published tool definitions.
+  - It called only `get_addresses` and `get_restaurant_menu`, and printed only shapes (key names and types).
+  - Its token was wiped on exit.
+- **Fix (`backend/app/integrations/swiggy/adapter.py`):**
+  - `get_restaurant_menu` now opens one session, calls `get_addresses`, and keeps **only** the address id (Swiggy's default first). Address text and phone are thrown away.
+  - It then calls `get_restaurant_menu` with `{restaurantId, addressId, page, pageSize}`. Coordinates are no longer sent.
+  - Order history now uses the same small `_saved_address_id` helper. Its behaviour is unchanged.
+- **Parser checked against the real successful reply:**
+  - `restaurant`, `categories[]` with `items[]` or `subcategories[]`, `page`, `pageSize`, `totalCategories` and `hasMore` were already read correctly.
+  - Three silent data losses were fixed:
+    - **Dish ratings** arrive as text ("4.3") and are now read as numbers.
+    - **Delivery time:** `deliveryTime` (minutes, next to Swiggy's own "15-20 MINS") fills `delivery_time_minutes` when `deliveryTimeMinutes` is absent.
+    - **Partial sections:** each section's `totalItems` / `hasMoreItems` are exposed as the new optional `total_items` / `has_more_items`.
+- **Controller (`backend/app/controllers/restaurant_controller.py`):**
+  - Every Swiggy error is now **logged** with its class and our safe message (no tokens, no personal data).
+  - Status codes:
+    - **No saved Swiggy address** → clear **409**.
+    - **Swiggy refusing a request** → 502 "Swiggy could not complete this request".
+    - **Unreadable reply** → keeps 502 "Swiggy returned an unusable response".
+- **Route:** same contract, so the frontend and Swagger keep working. The docs now say Swiggy's menu tool uses the saved Swiggy address, not the coordinates.
+- **Frontend:**
+  - **Retry rule:** moved to `src/config/queryRetry.ts`. It retries **once, only when no answer arrived** (a network blip). Any backend answer, 5xx included, is final, and "Try again" is still on the error screen.
+  - **Partial-section note:** the menu page notes when Swiggy shared only part of a section ("Swiggy shared 10 of 20 dishes in this section…"). The helper is in `src/utils/menu.ts`.
+
+### 3. Problems Faced
+- **No error detail:** the 8001 log had only "502 Bad Gateway" lines, because the controller swallowed the error.
+- **Token location:** the Swiggy token lives only in the 8001 server's memory, so the live reply couldn't be inspected from outside without a separate login.
+- **First live run:** every call was rejected before any menu came back, so the shape of a successful reply was still unknown and a second login was needed.
+- **Price comparison:** my first comparison matched nothing because dish lines in Swiggy's text are indented. I fixed the matching rather than drawing a wrong conclusion.
+- **Restart cost:** restarting 8001 to load the fix erases its in-memory Swiggy connection, so you have to reconnect once.
+- **Vite address:** Vite listens on `localhost` (IPv6), so a `127.0.0.1` health check falsely looked down.
+
+### 4. Solutions
+- **Separate diagnostic login:** one with the same official OAuth flow as `test_swiggy_live.py`, printing only shapes and saving public menu data locally for comparison. Nothing from the student's address was printed or kept.
+- **Arguments fixed from the source of truth:** the live tool's `inputSchema`, not guesses.
+- **Price unit (evidence only):** for all **268** live dishes, `price` exactly equals the "₹" amount in Swiggy's own text for the same dish ID, so this tool's price is in whole rupees. The stored value is unchanged and the page still shows it "as listed". Changing the display is left as your decision.
+- **Errors are now logged** (safe class and message), and refusals have their own honest message.
+- **The frontend no longer repeats deterministic failures,** and Swiggy itself marked this one `retryable: false`.
+
+### 5. Testing Results
+- **Live, before the fix:** all 4 restaurants returned `isError=True` with "addressId is required", reproducing the exact `SwiggyToolError` behind the 502.
+- **Live, after the fix, through the real stack** (route → controller → service → fixed adapter → MCP client; only login checks swapped out in memory):
+  - **HTTP 200 for all 4 restaurants**, all `data_source = swiggy_live`;
+  - 62, 57, 80 and 37 dishes on page 1;
+  - `has_more = true`, with 19, 15, 9 and 14 categories;
+  - every dish had a price and a veg flag.
+- **Page 2 (live):** also succeeded, and contained sections with sub-sections.
+- **Regression proof:** the old committed adapter, run against a fake that follows Swiggy's live rules, fails with `SwiggyToolError: … addressId is required`. The fixed adapter succeeds.
+- **Backend:** **527 passed** (522 before + 5 new):
+  - address id sent and no coordinates;
+  - real live shape mapped;
+  - no saved address → 409, with the menu tool never called;
+  - refusal → honest 502 plus a log line;
+  - the live error envelope read as `SwiggyToolError`.
+  - Two existing tests were updated for the new call order.
+- **Frontend:** type check pass, ESLint 0 problems, **Vitest 23/23** (6 new: retry rule and partial sections), production build pass (main chunk 521.5 KB).
+- **8001 restarted** in live mode with the fix (`/docs` → 200). The frontend proxy reaches it (401 without login), and your 8000 server was untouched.
+- **Pending:** clicking through the real frontend and Swagger after you reconnect Swiggy (see below).
+
+### 6. Current Limitations
+- **Menus use your saved Swiggy default address,** because the live tool requires one. If that address is far from campus, Swiggy may show delivery details for that address.
+- **Up to 10 dishes per section:** Swiggy's menu tool sends at most 10 dishes per section and offers no way to fetch the rest. The page now says so instead of looking complete.
+- **Menu prices are still labelled "as listed",** although the live evidence shows whole rupees for this tool. Swiggy's docs don't state the unit.
+- **Search dish ratings:** `search_menu` dish ratings use the same reader and now also accept numeric text. Search replies weren't re-inspected live in this task.

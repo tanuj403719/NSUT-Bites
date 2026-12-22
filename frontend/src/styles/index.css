@@ -1,0 +1,168 @@
+@import "tailwindcss";
+
+/* ---------- Design tokens (see frontend/design_system.md) ---------- */
+@theme {
+  --color-ground: #fff8f0;
+  --color-surface: #ffffff;
+  --color-kraft: #f5eadc;
+  --color-line: #e6d9c9;
+  --color-line-strong: #8a7b6c;
+  --color-ink: #1f1a15;
+  --color-ink-2: #5c5249;
+  --color-ink-3: #776b5f;
+  --color-orange: #f76b15;
+  --color-orange-hover: #e85f0c;
+  --color-orange-ink: #b23a0a;
+  --color-orange-tint: #ffe8d6;
+  --color-green: #1b6e45;
+  --color-green-tint: #e6f4ec;
+  --color-amber: #8a5300;
+  --color-amber-tint: #fff0d2;
+  --color-amber-ink: #f2b33d;
+  --color-red: #b42318;
+  --color-red-tint: #fdecea;
+  --color-nonveg: #8b2a1c;
+
+  --font-display: "Baloo 2 Variable", "Baloo 2", ui-rounded, system-ui, sans-serif;
+  --font-sans: "Figtree Variable", "Figtree", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+
+  --radius-control: 10px;
+  --radius-card: 16px;
+
+  --shadow-card: 0 1px 2px rgb(31 26 21 / 0.06), 0 10px 24px -16px rgb(31 26 21 / 0.35);
+  --shadow-pop: 0 2px 6px rgb(31 26 21 / 0.08), 0 24px 48px -20px rgb(31 26 21 / 0.45);
+
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+}
+
+/* ---------- Base ---------- */
+@layer base {
+  html {
+    color-scheme: light;
+    /* Keep focused elements clear of the sticky header (top) and the phone tab bar (bottom). */
+    scroll-padding-top: 5rem;
+    scroll-padding-bottom: 6rem;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+  body {
+    @apply bg-ground text-ink font-sans antialiased;
+    font-size: 1rem;
+    line-height: 1.5;
+    min-height: 100dvh;
+  }
+  h1, h2, h3 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+    letter-spacing: -0.01em;
+  }
+  ::selection {
+    background: var(--color-orange-tint);
+    color: var(--color-ink);
+  }
+  a, button, [role="button"], input, select, textarea, label {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+  input, textarea, select {
+    caret-color: var(--color-orange-ink);
+  }
+  /* One visible, high-contrast focus ring everywhere (2px ink + ground-coloured offset). */
+  :focus-visible {
+    outline: 2px solid var(--color-ink);
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* ---------- Signature shapes ---------- */
+@layer components {
+  /* A dashed tear line, like the perforation between a ticket and its stub. */
+  .tear-x {
+    background-image: linear-gradient(to right, var(--color-line-strong) 50%, transparent 0);
+    background-size: 10px 1px;
+    background-repeat: repeat-x;
+    height: 1px;
+  }
+  .tear-y {
+    background-image: linear-gradient(to bottom, var(--color-line-strong) 50%, transparent 0);
+    background-size: 1px 10px;
+    background-repeat: repeat-y;
+    width: 1px;
+  }
+  /* Ticket with two semicircle notches on the tear line (position set with --notch-x / --notch-y). */
+  /* The mask would clip a box-shadow, so the shadow lives on a wrapper (.ticket-shadow) as drop-shadow,
+     which follows the notched outline. */
+  .ticket-shadow {
+    filter: drop-shadow(0 1px 1px rgb(31 26 21 / 0.08)) drop-shadow(0 8px 12px rgb(31 26 21 / 0.1));
+  }
+  .ticket {
+    --notch: 11px;
+    background: var(--color-surface);
+    border-radius: var(--radius-card);
+    -webkit-mask:
+      radial-gradient(circle var(--notch) at var(--notch-x, 0) var(--notch-y, 50%), #0000 98%, #000) left / 51% 100% no-repeat,
+      radial-gradient(circle var(--notch) at calc(100% - var(--notch-x, 0px)) var(--notch-y, 50%), #0000 98%, #000) right / 51% 100% no-repeat;
+    mask:
+      radial-gradient(circle var(--notch) at var(--notch-x, 0) var(--notch-y, 50%), #0000 98%, #000) left / 51% 100% no-repeat,
+      radial-gradient(circle var(--notch) at calc(100% - var(--notch-x, 0px)) var(--notch-y, 50%), #0000 98%, #000) right / 51% 100% no-repeat;
+  }
+  /* Skeleton shimmer is a calm pulse; disabled under reduced motion. */
+  .skeleton {
+    background: var(--color-kraft);
+    border-radius: 8px;
+    animation: skeleton-pulse 1.4s ease-in-out infinite;
+  }
+}
+
+/* No rubber-band bounce for mouse/trackpad users; touch keeps pull-to-refresh. */
+@media (pointer: fine) {
+  html { overscroll-behavior: none; }
+}
+
+@keyframes skeleton-pulse {
+  50% { opacity: 0.55; }
+}
+
+/* Pressable things answer instantly to a press (Emil: scale .97, 160ms ease-out). */
+.pressable {
+  transition: transform 160ms var(--ease-out), background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+.pressable:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
+  .pressable:active:not(:disabled) {
+    transform: none;
+  }
+  .skeleton {
+    animation: none;
+  }
+}
+
+/* ---------- Dialog motion (Emil: enter 220ms ease-out, exit faster; never from scale(0)) ---------- */
+@keyframes overlay-in { from { opacity: 0; } }
+@keyframes overlay-out { to { opacity: 0; } }
+@keyframes dialog-in { from { opacity: 0; transform: translate(-50%, -48%) scale(0.96); } }
+@keyframes dialog-out { to { opacity: 0; transform: translate(-50%, -48%) scale(0.97); } }
+.dialog-overlay[data-state="open"] { animation: overlay-in 200ms var(--ease-out); }
+.dialog-overlay[data-state="closed"] { animation: overlay-out 150ms var(--ease-out); }
+.dialog-content[data-state="open"] { animation: dialog-in 220ms var(--ease-out); }
+.dialog-content[data-state="closed"] { animation: dialog-out 160ms var(--ease-out); }
+
+/* ---------- Stamp landing: only when verification genuinely increases ---------- */
+@keyframes stamp-land {
+  from { opacity: 0; transform: scale(0.88) rotate(-8deg); }
+  to { opacity: 1; transform: scale(1) rotate(-8deg); }
+}
+.stamp-land { animation: stamp-land 260ms var(--ease-out) both; }

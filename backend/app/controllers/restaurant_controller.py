@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Awaitable
 from typing import TypeVar
 
@@ -8,9 +9,9 @@ from app.exceptions.swiggy_exceptions import (
     SwiggyConnectionRequiredError,
     SwiggyError,
     SwiggyInvalidResponseError,
+    SwiggyNoAddressError,
     SwiggyTimeoutError,
     SwiggyToolError,
-    SwiggyToolNotAllowedError,
     SwiggyUnavailableError,
 )
 from app.schemas.restaurant_schema import (
@@ -23,13 +24,13 @@ from app.services.restaurant_service import RestaurantService
 
 T = TypeVar("T")
 
+logger = logging.getLogger("uvicorn.error")
 
-# Runs a service call and turns Swiggy errors into short, safe HTTP errors.
-async def _run(call: Awaitable[T]) -> T:
-    try:
-        return await call
-    except SwiggyConnectionRequiredError:
-        raise HTTPException(
+
+# Turns one Swiggy error into a short, safe HTTP error for the API client (no tokens or provider details).
+def _to_http_error(error: SwiggyError) -> HTTPException:
+    if isinstance(error, SwiggyConnectionRequiredError):
+        return HTTPException(
             status.HTTP_403_FORBIDDEN,
             {
                 "code": "SWIGGY_CONNECTION_REQUIRED",
@@ -37,19 +38,38 @@ async def _run(call: Awaitable[T]) -> T:
                 "finish the login in your browser, then try again.",
             },
         )
-    except SwiggyAuthRequiredError:
-        raise HTTPException(
+    if isinstance(error, SwiggyAuthRequiredError):
+        return HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "Swiggy access is not authorized. Live mode needs a Swiggy OAuth token.",
         )
-    except SwiggyTimeoutError:
-        raise HTTPException(status.HTTP_504_GATEWAY_TIMEOUT, "Swiggy did not respond in time")
-    except SwiggyUnavailableError:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Swiggy is currently unavailable")
-    except (SwiggyInvalidResponseError, SwiggyToolError):
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Swiggy returned an unusable response")
-    except (SwiggyToolNotAllowedError, SwiggyError):
-        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Food discovery failed")
+    if isinstance(error, SwiggyNoAddressError):
+        return HTTPException(
+            status.HTTP_409_CONFLICT,
+            "Swiggy needs at least one saved delivery address to show a restaurant menu. "
+            "Add one in the Swiggy app, then try again.",
+        )
+    if isinstance(error, SwiggyTimeoutError):
+        return HTTPException(status.HTTP_504_GATEWAY_TIMEOUT, "Swiggy did not respond in time")
+    if isinstance(error, SwiggyUnavailableError):
+        return HTTPException(status.HTTP_502_BAD_GATEWAY, "Swiggy is currently unavailable")
+    if isinstance(error, SwiggyToolError):  # Swiggy answered, but refused or could not do this request
+        return HTTPException(status.HTTP_502_BAD_GATEWAY, "Swiggy could not complete this request")
+    if isinstance(error, SwiggyInvalidResponseError):  # Swiggy answered, but in a shape we cannot read
+        return HTTPException(status.HTTP_502_BAD_GATEWAY, "Swiggy returned an unusable response")
+    return HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Food discovery failed")
+
+
+# Runs a service call and turns Swiggy errors into short, safe HTTP errors.
+# The error class and our own message go to the server log so a 502 can be diagnosed later. These
+# messages never contain tokens or personal data: Swiggy's error text is shortened and token-like
+# strings are hidden by the client, and shape errors list key names and types only.
+async def _run(call: Awaitable[T]) -> T:
+    try:
+        return await call
+    except SwiggyError as error:
+        logger.warning("Swiggy discovery request failed: %s: %s", type(error).__name__, error)
+        raise _to_http_error(error) from None
 
 
 # Restaurant discovery: searches restaurants by text and location.

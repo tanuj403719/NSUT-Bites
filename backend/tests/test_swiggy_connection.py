@@ -327,11 +327,14 @@ def test_wrapped_response_also_parsed(live_client, campus) -> None:
 def test_menu_and_dish_search_live(live_client, campus) -> None:
     headers, _ = make_user(live_client, campus)
     connect_fully(live_client, headers)
+    FakeMcp.handlers["get_addresses"] = {"addresses": [{"id": "addr-1"}], "resolution": {"defaultAddressId": "addr-1"}}
     FakeMcp.payload = {"restaurant": {"id": "fixture-rest-1", "name": "Fixture Kitchen"},
                        "categories": [{"title": "Mains", "items": [{"id": "d1", "name": "Dal", "price": 149}]}],
                        "page": 1, "pageSize": 5, "totalCategories": 1, "hasMore": False}
     menu = live_client.get("/api/v1/restaurants/fixture-rest-1/menu", params=LOCATION, headers=headers)
     assert menu.status_code == 200 and menu.json()["categories"][0]["items"][0]["price"] == 149
+    menu_arguments = [args for name, args in FakeMcp.arguments if name == "get_restaurant_menu"]
+    assert menu_arguments == [{"restaurantId": "fixture-rest-1", "addressId": "addr-1", "page": 1, "pageSize": 5}]
     FakeMcp.payload = {"items": [{"menu_item_id": "d1", "name": "Dal", "price": 149}], "totalItems": 1, "hasMore": False}
     dishes = live_client.get("/api/v1/menu/search", params={"query": "dal", **LOCATION}, headers=headers)
     assert dishes.status_code == 200 and dishes.json()["data_source"] == "swiggy_live"

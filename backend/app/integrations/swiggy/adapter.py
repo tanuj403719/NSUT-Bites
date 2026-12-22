@@ -116,6 +116,8 @@ def _require_named_dict(raw: Any, what: str) -> dict[str, Any]:
 
 
 # Converts one Swiggy restaurant (from search or from a menu) into our RestaurantResponse.
+# Menus send "deliveryTime" instead of "deliveryTimeMinutes"; live menus showed it in minutes next to
+# Swiggy's own text like "15-20 MINS", so it is used only when deliveryTimeMinutes is absent.
 def _to_restaurant(raw: Any) -> RestaurantResponse:
     raw = _require_named_dict(raw, "restaurant")
     cuisines = raw.get("cuisines")
@@ -123,6 +125,9 @@ def _to_restaurant(raw: Any) -> RestaurantResponse:
     availability = _opt_str(raw.get("availabilityStatus"))
     if availability is None and is_open is not None:
         availability = "OPEN" if is_open else "CLOSED"
+    delivery_minutes = _opt_int(raw.get("deliveryTimeMinutes"))
+    if delivery_minutes is None:
+        delivery_minutes = _opt_int(raw.get("deliveryTime"))
     return RestaurantResponse(
         restaurant_id=_opt_str(raw.get("id")),
         name=raw["name"],
@@ -133,11 +138,12 @@ def _to_restaurant(raw: Any) -> RestaurantResponse:
         total_ratings=_opt_int(raw.get("totalRatings")),
         area_name=_opt_str(raw.get("areaName")),
         distance_km=_opt_float(raw.get("distanceKm")),
-        delivery_time_minutes=_opt_int(raw.get("deliveryTimeMinutes")),
+        delivery_time_minutes=delivery_minutes,
     )
 
 
 # Converts one Swiggy dish into our MenuItemResponse (search results and menus use slightly different names).
+# The live menu sends a dish rating as text (for example "4.3"), so numeric text is read as a number.
 def _to_menu_item(raw: Any) -> MenuItemResponse:
     raw = _require_named_dict(raw, "menu item")
     return MenuItemResponse(
@@ -147,7 +153,7 @@ def _to_menu_item(raw: Any) -> MenuItemResponse:
         price=_opt_float(raw.get("price")),
         is_veg=_opt_bool(raw.get("isVeg")),
         in_stock=_opt_bool(raw.get("inStock")),
-        rating=_opt_float(raw.get("rating")),
+        rating=_num(raw.get("rating")),
         image_url=_opt_str(raw.get("imageUrl")),
         is_bestseller=_opt_bool(raw.get("isBestseller")),
         has_variants=_opt_bool(raw.get("hasVariants")),
@@ -158,6 +164,7 @@ def _to_menu_item(raw: Any) -> MenuItemResponse:
 
 
 # Converts a Swiggy menu category (which may hold sub-categories) into MenuCategoryResponse.
+# totalItems / hasMoreItems are kept so a client can tell the student when Swiggy sent only part of a section.
 def _to_category(raw: Any) -> MenuCategoryResponse:
     if not isinstance(raw, dict) or not isinstance(raw.get("title"), str):
         raise SwiggyInvalidResponseError("Swiggy menu category is missing a title")
@@ -166,6 +173,8 @@ def _to_category(raw: Any) -> MenuCategoryResponse:
         title=raw["title"],
         items=[_to_menu_item(item) for item in _list_field(raw, "items")],
         subcategories=[_to_category(sub) for sub in _list_field(raw, "subcategories")],
+        total_items=_opt_int(raw.get("totalItems")),
+        has_more_items=_opt_bool(raw.get("hasMoreItems")),
     )
 
 
@@ -386,20 +395,25 @@ class SwiggyFoodAdapter:
             next_offset=_opt_int(data.get("nextOffset")),
         )
 
+    # Asks Swiggy for the student's saved addresses and returns ONLY the chosen address id
+    # (Swiggy's own default first). Address text, phone numbers and everything else are thrown away here.
+    @staticmethod
+    async def _saved_address_id(client: SwiggyMcpClient) -> str:
+        return _pick_address_id(_unwrap(await client.call_tool("get_addresses", {})))
+
     # Gets one page of a restaurant's menu with the "get_restaurant_menu" tool.
+    # The live tool REQUIRES "addressId" and does not accept latitude/longitude (confirmed from the tool's
+    # published inputSchema and its "addressId is required" error), so we first read the student's saved
+    # address id and then ask for the menu in the same session. The coordinates are not sent to Swiggy.
     async def get_restaurant_menu(
         self, restaurant_id: str, latitude: float, longitude: float, page: int, page_size: int
     ) -> RestaurantMenuResponse:
-        data = await self._call(
-            "get_restaurant_menu",
-            {
-                "restaurantId": restaurant_id,
-                "latitude": latitude,
-                "longitude": longitude,
-                "page": page,
-                "pageSize": page_size,
-            },
-        )
+        async with self._client_factory() as client:
+            address_id = await self._saved_address_id(client)
+            data = _unwrap(await client.call_tool(
+                "get_restaurant_menu",
+                {"restaurantId": restaurant_id, "addressId": address_id, "page": page, "pageSize": page_size},
+            ))
         return RestaurantMenuResponse(
             data_source=LIVE_SOURCE,
             restaurant=_to_restaurant(data.get("restaurant")),
@@ -438,9 +452,7 @@ class SwiggyFoodAdapter:
     # Gets the student's recent orders: finds an address id first (needed by Swiggy), then lists orders.
     async def get_order_history(self, limit: int) -> list[ProviderOrderSummary]:
         async with self._client_factory() as client:
-            addresses = _unwrap(await client.call_tool("get_addresses", {}))
-            address_id = _pick_address_id(addresses)  # everything else in "addresses" is discarded here
-            del addresses
+            address_id = await self._saved_address_id(client)  # everything else in the addresses is discarded
             data = _unwrap(await client.call_tool("get_food_orders", {"addressId": address_id, "orderCount": limit}))
         return [_to_order_summary(order) for order in _list_field(data, "orders")]
 
