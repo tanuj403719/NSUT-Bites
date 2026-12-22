@@ -34,6 +34,16 @@ def evaluate_purchase_status(order_status: str | None, post_status: str | None) 
     return False, f"The order status ('{order_status or post_status}') is not recognised as delivered."
 
 
+# Full purchase check for one order: Swiggy's answer must name exactly the order we asked for
+# (missing or different identity always fails), and then the status must prove delivery.
+def evaluate_purchase(details: ProviderOrderDetails) -> tuple[bool, str]:
+    if details.provider_order_id is None:
+        return False, "Swiggy's answer does not state which order it describes, so it cannot be verified."
+    if not details.identity_confirmed():
+        return False, "Swiggy's answer describes a different order, so it cannot be verified."
+    return evaluate_purchase_status(details.order_status, details.post_status)
+
+
 # Business logic for a student's own Swiggy orders: ownership checks and purchase verification.
 class SwiggyOrderService:
     # Needs the data adapter, who is asking, and a way to find that user's current Swiggy connection id.
@@ -87,7 +97,7 @@ class SwiggyOrderService:
     # Returns safe details of one of the student's own orders.
     async def get_my_order_details(self, order_ref: str) -> OrderDetailsResponse:
         details = await self._fetch_owned_order(order_ref)
-        eligible, reason = evaluate_purchase_status(details.order_status, details.post_status)
+        eligible, reason = evaluate_purchase(details)
         return OrderDetailsResponse(
             data_source=self._adapter.data_source,
             order_ref=order_ref,
@@ -106,7 +116,7 @@ class SwiggyOrderService:
     # Re-checks the order with Swiggy and returns a safe snapshot for Campus Finds (this is NOT a review).
     async def verify_purchase(self, order_ref: str) -> PurchaseSnapshot:
         details = await self._fetch_owned_order(order_ref)
-        eligible, reason = evaluate_purchase_status(details.order_status, details.post_status)
+        eligible, reason = evaluate_purchase(details)
         return PurchaseSnapshot(
             data_source=self._adapter.data_source,
             verified_purchase=eligible and self._adapter.data_source == LIVE_SOURCE,

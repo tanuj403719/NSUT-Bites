@@ -34,3 +34,6 @@ class OrderHistoryAdapter(Protocol):
 
     # Gets one order's cleaned details.
     async def get_order_details(self, order_id: str) -> ProviderOrderDetails: ...
+
+    # Gets several orders' cleaned details (one session, one call at a time), in the same order as asked.
+    async def get_many_order_details(self, order_ids: list[str]) -> list[ProviderOrderDetails]: ...

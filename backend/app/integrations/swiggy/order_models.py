@@ -32,6 +32,9 @@ class ProviderOrderItem(BaseModel):
     final_price: float | None = None
     packing_charges: float | None = None
     is_veg: bool | None = None
+    # Price shown on this dish line, in paise. Set ONLY when Swiggy labelled it as rupees ("₹").
+    # It may be for the whole line (all units), so it is a per-unit price only when quantity is 1.
+    line_price_paise: int | None = None
 
 
 # The whole-order money fields exactly as Swiggy sent them. Units are NOT confirmed.
@@ -43,11 +46,16 @@ class ProviderOrderPricing(BaseModel):
     delivery_charge: float | None = None
     tax: float | None = None
     is_coupon_applied: bool | None = None
+    # Exact paise amounts, set ONLY when Swiggy labelled the amount as rupees ("₹"); otherwise None.
+    order_total_paise: int | None = None
+    discount_paise: int | None = None
 
 
 # The cleaned details of one order.
+# order_id is the id WE asked for; provider_order_id is the id Swiggy's answer itself states (None if absent).
 class ProviderOrderDetails(BaseModel):
     order_id: str
+    provider_order_id: str | None = None
     restaurant_id: str | None = None
     restaurant_name: str | None = None
     order_status: str | None = None
@@ -55,3 +63,7 @@ class ProviderOrderDetails(BaseModel):
     ordered_time: str | None = None
     items: list[ProviderOrderItem] = []
     pricing: ProviderOrderPricing = ProviderOrderPricing()
+
+    # True only when Swiggy's answer explicitly names exactly the order we asked for.
+    def identity_confirmed(self) -> bool:
+        return self.provider_order_id is not None and self.provider_order_id == self.order_id

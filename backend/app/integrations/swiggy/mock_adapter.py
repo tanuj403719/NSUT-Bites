@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from app.exceptions.swiggy_exceptions import SwiggyOrderReferenceError
 from app.integrations.swiggy.order_models import (
     ProviderOrderDetails,
@@ -5,6 +7,7 @@ from app.integrations.swiggy.order_models import (
     ProviderOrderPricing,
     ProviderOrderSummary,
 )
+from app.utils.money import rupees_to_paise
 from app.schemas.restaurant_schema import (
     MenuCategoryResponse,
     MenuItemResponse,
@@ -57,7 +60,7 @@ MOCK_MENU_ITEMS = [
 MOCK_ORDER_DETAILS = [
     # Delivered, with a coupon discount.
     ProviderOrderDetails(
-        order_id="mock-order-1", restaurant_id="mock-rest-1", restaurant_name="Mock Biryani House",
+        order_id="mock-order-1", provider_order_id="mock-order-1", restaurant_id="mock-rest-1", restaurant_name="Mock Biryani House",
         order_status="DELIVERED", post_status="DELIVERED", ordered_time="2026-01-05 13:10",
         items=[ProviderOrderItem(item_id="mock-item-1", name="Mock Chicken Biryani", quantity=2,
                                  base_price=250.0, final_price=500.0, packing_charges=10.0, is_veg=False)],
@@ -66,7 +69,7 @@ MOCK_ORDER_DETAILS = [
     ),
     # Cancelled.
     ProviderOrderDetails(
-        order_id="mock-order-2", restaurant_id="mock-rest-2", restaurant_name="Mock Pizza Corner",
+        order_id="mock-order-2", provider_order_id="mock-order-2", restaurant_id="mock-rest-2", restaurant_name="Mock Pizza Corner",
         order_status="CANCELLED", post_status="CANCELLED", ordered_time="2026-01-04 20:30",
         items=[ProviderOrderItem(item_id="mock-item-3", name="Mock Margherita Pizza", quantity=1,
                                  base_price=300.0, final_price=300.0, is_veg=True)],
@@ -75,7 +78,7 @@ MOCK_ORDER_DETAILS = [
     ),
     # Delivered, no discount.
     ProviderOrderDetails(
-        order_id="mock-order-3", restaurant_id="mock-rest-1", restaurant_name="Mock Biryani House",
+        order_id="mock-order-3", provider_order_id="mock-order-3", restaurant_id="mock-rest-1", restaurant_name="Mock Biryani House",
         order_status="DELIVERED", post_status="DELIVERED", ordered_time="2026-01-03 12:00",
         items=[ProviderOrderItem(item_id="mock-item-2", name="Mock Veg Biryani", quantity=1,
                                  base_price=200.0, final_price=200.0, is_veg=True)],
@@ -84,7 +87,7 @@ MOCK_ORDER_DETAILS = [
     ),
     # Still being prepared (active).
     ProviderOrderDetails(
-        order_id="mock-order-4", restaurant_id="mock-rest-1", restaurant_name="Mock Biryani House",
+        order_id="mock-order-4", provider_order_id="mock-order-4", restaurant_id="mock-rest-1", restaurant_name="Mock Biryani House",
         order_status="PREPARING", post_status="PREPARING", ordered_time="2026-01-06 19:45",
         items=[ProviderOrderItem(item_id="mock-item-1", name="Mock Chicken Biryani", quantity=1,
                                  base_price=250.0, final_price=250.0, is_veg=False)],
@@ -92,6 +95,24 @@ MOCK_ORDER_DETAILS = [
                                      coupon_discount=0.0, delivery_charge=20.0, tax=10.0, is_coupon_applied=False),
     ),
 ]
+
+
+
+
+# Gives the fictional mock amounts exact paise values. Mock prices are defined by us in rupees, so this is
+# safe here (real Swiggy amounts are converted only when Swiggy labels them with "₹").
+def _add_mock_paise(orders: list[ProviderOrderDetails]) -> None:
+    for order in orders:
+        if order.pricing.order_total is not None:
+            order.pricing.order_total_paise = rupees_to_paise(Decimal(str(order.pricing.order_total)))
+        if order.pricing.order_discount is not None:
+            order.pricing.discount_paise = rupees_to_paise(Decimal(str(order.pricing.order_discount)))
+        for item in order.items:
+            if item.final_price is not None:
+                item.line_price_paise = rupees_to_paise(Decimal(str(item.final_price)))
+
+
+_add_mock_paise(MOCK_ORDER_DETAILS)
 
 
 # Offline stand-in for the live adapter. It returns the same response types, always labelled "mock".
@@ -171,3 +192,7 @@ class MockSwiggyAdapter:
             if order.order_id == order_id:
                 return order
         raise SwiggyOrderReferenceError("Unknown mock order")
+
+    # Returns the fictional details of several orders, in the same order as asked.
+    async def get_many_order_details(self, order_ids: list[str]) -> list[ProviderOrderDetails]:
+        return [await self.get_order_details(order_id) for order_id in order_ids]

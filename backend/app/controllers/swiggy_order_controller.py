@@ -19,7 +19,7 @@ logger = logging.getLogger("uvicorn.error")
 
 # Turns order-related errors into short, safe HTTP errors (never includes order or personal data).
 # The error class and our own message are logged for developers; they contain no order values.
-def _to_http_error(error: SwiggyError) -> HTTPException:
+def swiggy_error_to_http(error: SwiggyError) -> HTTPException:
     logger.warning("Swiggy order request failed: %s: %s", type(error).__name__, error)
     if isinstance(error, SwiggyConnectionRequiredError):
         return HTTPException(
@@ -52,7 +52,7 @@ async def get_my_orders(limit: int, service: SwiggyOrderService) -> OrderHistory
     try:
         return await service.get_my_orders(limit)
     except SwiggyError as error:
-        raise _to_http_error(error)
+        raise swiggy_error_to_http(error)
 
 
 # Returns safe details of one of the student's own orders.
@@ -60,4 +60,4 @@ async def get_my_order_details(order_ref: str, service: SwiggyOrderService) -> O
     try:
         return await service.get_my_order_details(order_ref)
     except SwiggyError as error:
-        raise _to_http_error(error)
+        raise swiggy_error_to_http(error)

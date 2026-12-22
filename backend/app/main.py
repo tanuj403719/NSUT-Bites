@@ -9,7 +9,16 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db
 from app.integrations.swiggy.connection_manager import connection_manager
-from app.routes import auth_routes, restaurant_routes, swiggy_order_routes, swiggy_routes, user_routes
+from app.routes import (
+    auth_routes,
+    campus_drop_routes,
+    campus_find_routes,
+    campus_pickup_point_routes,
+    restaurant_routes,
+    swiggy_order_routes,
+    swiggy_routes,
+    user_routes,
+)
 
 
 # App start/stop hook: on shutdown, cancel pending Swiggy logins, close listeners and wipe tokens.
@@ -25,6 +34,9 @@ app.include_router(user_routes.router)
 app.include_router(swiggy_routes.router)
 app.include_router(swiggy_order_routes.router)
 app.include_router(restaurant_routes.router)
+app.include_router(campus_find_routes.router)
+app.include_router(campus_pickup_point_routes.router)
+app.include_router(campus_drop_routes.router)
 
 
 # Root endpoint: returns a simple welcome message.

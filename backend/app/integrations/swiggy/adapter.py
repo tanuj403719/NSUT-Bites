@@ -13,6 +13,7 @@ from app.integrations.swiggy.order_models import (
     ProviderOrderPricing,
     ProviderOrderSummary,
 )
+from app.utils.money import labelled_rupees_to_paise
 from app.schemas.restaurant_schema import (
     MenuCategoryResponse,
     MenuItemResponse,
@@ -42,9 +43,11 @@ TEXT_PRICE_LABELS = {
     "delivery charge": "delivery_charge", "taxes": "tax", "tax": "tax", "discount": "order_discount",
 }
 _LABEL_LINE = re.compile(r"^(?P<label>[A-Za-z][A-Za-z ]{0,30}?)(?:\s*\(\d+\))?\s*:\s*(?P<value>.*)$")
+# The explicit order header, e.g. "Order 123456 - Delivered (DELIVERED)": the id is the number right after "Order".
+_ORDER_HEADER = re.compile(r"^order\s*(?:id|no\.?)?\s*[:#]?\s*(?P<id>\d+)(?=\s|$)", re.IGNORECASE)
 _ITEM_LINE = re.compile(
     r"^[-•*]\s*(?P<name>.+?)\s+[x×]\s*(?P<qty>\d+)"
-    r"(?:\s+-\s+₹?\s*(?P<price>\d[\d,]*(?:\.\d+)?))?"
+    r"(?:\s+-\s+(?P<price>₹?\s*\d[\d,]*(?:\.\d+)?))?"
     r"(?:\s*\|\s*(?P<label>[^\[|]+?))?\s*(?:\[[^\]]*\]?)?\s*$"
 )
 
@@ -252,12 +255,23 @@ def _item_from_text(line: str) -> ProviderOrderItem:
         name = re.sub(r"\[[^\]]*\]?", "", line.lstrip("-•* ")).strip()
         return ProviderOrderItem(name=name or "Unknown item")
     label = (match.group("label") or "").strip()
+    price_text = match.group("price")
     return ProviderOrderItem(
         name=match.group("name").strip(),
         quantity=int(match.group("qty")),
-        final_price=_money_text(match.group("price")) if match.group("price") else None,
+        final_price=_money_text(price_text) if price_text else None,
+        line_price_paise=labelled_rupees_to_paise(price_text),  # only when shown with "₹"
         is_veg=_veg_from_text(label) if label else None,
     )
+
+
+# Reads the order id from the explicit header line ("Order <id> - ..."). Returns None if there is no such header.
+# A number found anywhere else in the text is NOT accepted as the order's identity.
+def _order_id_from_header(header_lines: list[str]) -> str | None:
+    if not header_lines:
+        return None
+    match = _ORDER_HEADER.match(header_lines[0])
+    return match.group("id") if match else None
 
 
 # Builds order details from the plain labelled text Swiggy's live server actually returns.
@@ -266,7 +280,7 @@ def _parse_order_text(text: str, order_id: str) -> ProviderOrderDetails:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     header_lines: list[str] = []
     items: list[ProviderOrderItem] = []
-    prices: dict[str, float | None] = {}
+    prices: dict[str, float | int | None] = {}
     ordered_time: str | None = None
     section: str | None = None
     seen_label = False
@@ -281,6 +295,10 @@ def _parse_order_text(text: str, order_id: str) -> ProviderOrderDetails:
                 ordered_time = value or None
             elif label in TEXT_PRICE_LABELS:
                 prices[TEXT_PRICE_LABELS[label]] = _money_text(value)
+                if label == "order total":
+                    prices["order_total_paise"] = labelled_rupees_to_paise(value)
+                elif label == "discount":
+                    prices["discount_paise"] = labelled_rupees_to_paise(value)
             continue  # delivery address, payment, reorderable and unknown labels are not kept
         if section == "items" and line.startswith(("-", "•", "*")):
             items.append(_item_from_text(line))
@@ -294,6 +312,7 @@ def _parse_order_text(text: str, order_id: str) -> ProviderOrderDetails:
         logger.warning("Swiggy order status not recognised; header shapes: %s", [_mask_shape(line) for line in header_lines])
     return ProviderOrderDetails(
         order_id=order_id,
+        provider_order_id=_order_id_from_header(header_lines),
         order_status=statuses[0] if statuses else None,
         post_status=statuses[1] if len(statuses) > 1 else None,
         ordered_time=ordered_time,
@@ -429,22 +448,35 @@ class SwiggyFoodAdapter:
     async def get_order_details(self, order_id: str) -> ProviderOrderDetails:
         async with self._client_factory() as client:
             raw = await client.call_tool("get_food_order_details", {"orderId": order_id})
+        return self._details_from_raw(raw, order_id)
+
+    # Gets several orders' details through ONE Swiggy session, one call at a time (never many in parallel).
+    async def get_many_order_details(self, order_ids: list[str]) -> list[ProviderOrderDetails]:
+        results: list[ProviderOrderDetails] = []
+        async with self._client_factory() as client:
+            for order_id in order_ids:
+                raw = await client.call_tool("get_food_order_details", {"orderId": order_id})
+                results.append(self._details_from_raw(raw, order_id))
+        return results
+
+    # Turns one raw get_food_order_details answer into cleaned details, from plain text or from JSON.
+    def _details_from_raw(self, raw: dict[str, Any], order_id: str) -> ProviderOrderDetails:
         if isinstance(raw.get(PLAIN_TEXT_KEY), str):
-            text = raw[PLAIN_TEXT_KEY]
-            details = _parse_order_text(text, order_id)  # the format the live server really uses
-            # Safe check (true/false and counts only): does Swiggy's answer name the order we asked for?
-            logger.info(
-                "Swiggy order details parsed from text: mentions_requested_order=%s, status_found=%s, items=%d, total_found=%s",
-                order_id in re.findall(r"\d+", text), details.order_status is not None, len(details.items),
-                details.pricing.order_total is not None,
-            )
-            return details
-        data = _unwrap(raw)  # the JSON format described in Swiggy's docs
-        try:
-            return self._parse_order_details(data, order_id)
-        except SwiggyInvalidResponseError as error:
-            # Add the SHAPE (key names and types only, never values) so a developer can see what differs.
-            raise SwiggyInvalidResponseError(f"{error}. Response shape: {_shape(data)}") from None
+            details = _parse_order_text(raw[PLAIN_TEXT_KEY], order_id)  # the format the live server really uses
+        else:
+            data = _unwrap(raw)  # the JSON format described in Swiggy's docs
+            try:
+                details = self._parse_order_details(data, order_id)
+            except SwiggyInvalidResponseError as error:
+                # Add the SHAPE (key names and types only, never values) so a developer can see what differs.
+                raise SwiggyInvalidResponseError(f"{error}. Response shape: {_shape(data)}") from None
+        # Safe log: true/false and counts only, never ids or values.
+        logger.info(
+            "Swiggy order details parsed: identity=%s, status_found=%s, items=%d, total_in_paise=%s",
+            "confirmed" if details.identity_confirmed() else ("missing" if details.provider_order_id is None else "mismatched"),
+            details.order_status is not None, len(details.items), details.pricing.order_total_paise is not None,
+        )
+        return details
 
     # Builds the cleaned order details from Swiggy's "get_food_order_details" answer.
     def _parse_order_details(self, data: dict[str, Any], order_id: str) -> ProviderOrderDetails:
@@ -452,7 +484,8 @@ class SwiggyFoodAdapter:
         if not isinstance(order, dict):
             raise SwiggyInvalidResponseError("Swiggy order details are missing the order")
         return ProviderOrderDetails(
-            order_id=_opt_str(order.get("order_id")) or order_id,
+            order_id=order_id,
+            provider_order_id=_opt_str(order.get("order_id")),  # the documented field; never filled in by us
             restaurant_id=_opt_str(order.get("restaurant_id")),
             restaurant_name=_opt_str(order.get("restaurant_name")),
             order_status=_opt_str(order.get("order_status")),

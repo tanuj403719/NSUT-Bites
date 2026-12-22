@@ -218,3 +218,1117 @@ Connect the backend to the Swiggy Food MCP server (read-only) and build three lo
 - A campus pickup location (so coordinates need not be sent each time).
 - No rate-limit handling or caching of Swiggy results yet.
 - The `httpx2`/`mcp-types` packages from the first (2.x) install may still be in the environment. They are not required.
+
+
+## Task 04B - Swiggy OAuth Local Proof
+
+### Task Given
+Prove, on a local machine only, that the backend can sign in to the Swiggy Food MCP server with the official OAuth 2.1 + PKCE flow and then call a read-only discovery tool. Tokens must stay in memory, nothing secret may be printed or saved, and Swiggy's login must not be bypassed.
+
+### Work Completed
+- `app/integrations/swiggy/oauth.py`:
+  - Uses the official `mcp` SDK OAuth flow: Dynamic Client Registration, PKCE with S256, scope `mcp:tools`, and the callback `http://localhost:8765/callback`.
+  - The registered client uses a generic name ("Local Dev MCP Client"), so no personal or project details are sent to Swiggy.
+  - `SwiggyOAuthProvider` is a small subclass that sends the token request as JSON, because Swiggy's token endpoint expects JSON.
+  - Tokens and the PKCE verifier live only in memory. They are never written to the database, `.env`, logs or source code.
+- `app/scripts/test_swiggy_live.py`: a manual script. It opens the official Swiggy login page in the browser, waits for the local callback, lists the tools and runs one `search_restaurants` call. It prints only counts and field names, never tokens or codes.
+- `tests/test_swiggy_oauth.py`: tests for the flow, using a fake Swiggy server.
+
+### Problems Faced
+1. Swiggy's token endpoint did not accept the form-encoded body the SDK sends by default.
+2. The macOS terminal has no `timeout` command, which an early command used.
+
+### Solutions
+1. The provider subclass re-encodes the same token request as JSON. No other part of the flow was changed.
+2. Ran the command without `timeout`.
+
+### Testing
+- `uv run pytest -q`: **113 passed** (82 earlier + 31 new).
+- No order, cart or payment tool was called.
+
+### Live MCP Verification
+- **Reported by the user:** the user ran `test_swiggy_live.py` and completed the Swiggy login in the browser themselves. Discovery found **20 tools**, and `search_restaurants` returned **10 restaurants**.
+- Real search answers are **not** wrapped in `data`. The keys seen were `dishes, hasMore, nextOffset, query, restaurants, total, totalDishes, totalRestaurants`. The adapter accepts both the wrapped and unwrapped shapes.
+
+### Pending Work
+- Turn the one-off proof into a per-user connection inside the API (done in Task 04C).
+- Production use needs Swiggy-approved redirect URIs and Swiggy's access approval.
+
+## Task 04C - Per-User Swiggy Connection
+
+### Task Given
+Let each logged-in NSUT Bites student connect their own Swiggy account through the browser login, and then use live discovery with their own connection. Tokens stay in memory, one user's token is never used for another user, and the app JWT is never used as a Swiggy token.
+
+### Work Completed
+- `app/integrations/swiggy/connection_manager.py`: an in-memory connection manager (one server worker, local development only).
+  - Connection states: `disconnected`, `pending`, `connected`, `failed`, `expired`.
+  - Only one login can be pending at a time; a second one gets 409.
+  - Each user has their own lock.
+  - The login runs as a background task. After it succeeds, interactive login is switched off, so a normal query can never open a browser login.
+  - Sessions expire after `SWIGGY_SESSION_LIFETIME_MINUTES`.
+  - On shutdown (FastAPI `lifespan`), pending logins are cancelled and tokens are wiped.
+- Endpoints (login required):
+  - `POST /api/v1/swiggy/connect`: starts the login and returns the official Swiggy login link.
+  - `GET /api/v1/swiggy/status`: shows only your own connection state.
+  - `DELETE /api/v1/swiggy/connection`: forgets your connection, and can optionally end it at Swiggy.
+- In live mode, discovery now uses the student's own connection. Without one, it returns a clear "connect first" error and never falls back to mock data.
+- `tests/test_swiggy_connection.py`: 27 tests.
+
+### Problems Faced
+1. Port 8000 was already in use by the user's own development server.
+2. The first log path for my test server did not exist, so that server never started.
+
+### Solutions
+1. Ran my live test server on port 8001 and left the user's server alone.
+2. Created the folder and started the server again.
+
+### Testing
+- `uv run pytest -q`: **140 passed** (113 earlier + 27 new).
+- **Reported by the user:** after the browser login, `GET /api/v1/swiggy/status` showed `connected`.
+
+### How to Test Manually
+1. Set `SWIGGY_MCP_MODE=live` and start the server.
+2. Log in to NSUT Bites in Swagger and click **Authorize**.
+3. Call `POST /api/v1/swiggy/connect`, open the returned link, and finish the Swiggy login yourself.
+4. Call `GET /api/v1/swiggy/status` until it says `connected`.
+5. Try a discovery endpoint.
+6. Call `DELETE /api/v1/swiggy/connection` to disconnect.
+7. Restarting the server always loses the connection, so connect again afterwards.
+
+### Pending Work
+- Connections live in one process's memory. They are lost on restart and do not work with several workers.
+- Encrypted, persistent token storage would be needed for production.
+
+## Task 05A - Order History and Purchase Verification
+
+### Task Given
+Let a student read their own recent Swiggy orders and the safe details of one order. Add a purchase-verification rule for later use by Campus Finds. Only read-only tools are allowed, private data must be dropped, and mock data must never count as a real purchase.
+
+### Work Completed
+- Added read-only tools to the allow-list: `get_addresses` (used only to get an address id, which Swiggy requires), `get_food_orders` and `get_food_order_details`.
+- Endpoints (login required; live mode also needs a Swiggy connection):
+  - `GET /api/v1/swiggy/orders?limit=1..15`: lists recent orders.
+  - `GET /api/v1/swiggy/orders/{order_ref}`: shows one order.
+- **Temporary references** (`app/integrations/swiggy/order_refs.py`): instead of Swiggy's real order ids, each order gets a temporary `order_ref`. It is tied to the user and their current connection, it expires, and it is cleared on disconnect.
+- **Privacy:** addresses, phone numbers, coordinates, customer ids, payment method and coupon codes are dropped in the adapter.
+- **Verification rule:** only an exact "delivered" status qualifies. Cancelled, failed, refunded, rejected and void are blocked, and unknown statuses are not eligible. Mock data never gives `verified_purchase = true`.
+- **Money:** the documentation gives no units, so amounts are returned unchanged and marked "unconfirmed".
+- `tests/test_swiggy_orders.py`.
+
+### Problems Faced
+1. The user saw mock orders. Their own server on port 8000 runs with `.env`'s `SWIGGY_MCP_MODE=mock`, while live mode was only on my port-8001 test server.
+2. `GET /orders/{order_ref}` returned HTTP 502 on the live server.
+3. Two older tests broke. The restaurant service now needs the current user, and `get_addresses` had moved from "blocked" to "allowed".
+
+### Solutions
+1. Explained the difference between the two servers. Live mode must be set on purpose; there is no fallback.
+2. Investigated and fixed in the "Task 05A Bug Fix" and debugging sections below.
+3. Updated those tests to match the intended design.
+
+### Testing
+- `uv run pytest -q`: **185 passed** (140 earlier + 45 new).
+
+### Live Integration Status
+- **Reported by the user and seen in my server log:** live order history returned HTTP 200.
+- Live order details failed with 502 at first. That was fixed later (see below).
+
+### How to Test Manually
+1. With live mode and a connected Swiggy account, call `GET /api/v1/swiggy/orders`.
+2. Copy an `order_ref` and call `GET /api/v1/swiggy/orders/{order_ref}`.
+3. Check that no address, phone number or payment data appears in the response.
+
+### Pending Work
+- Money units were unconfirmed at this point. They were later handled with explicit "₹" labels in Task 05B.
+
+## Task 05A Bug Fix
+
+### Task Given
+Two problems:
+1. Order history gave different `order_ref` values for the same orders on every fetch.
+2. `GET /api/v1/swiggy/orders/{order_ref}` returned 502 "Swiggy returned an unusable response".
+
+### Problems Faced
+- References changed on every listing, so an order's reference from an earlier listing no longer matched the current one.
+- The details call failed for every order.
+
+### Root Cause
+1. `OrderReferenceStore.issue()` always created a brand-new random reference and never reused the existing one for the same order.
+2. A safe diagnostic log (labels and line lengths only) showed that Swiggy's live `get_food_order_details` does **not** return the documented JSON. It returns an empty `structuredContent`, `isError=false`, and one plain-text block of labelled lines (`Placed:`, `Items (N):`, item lines, `Delivery address:`, `Order total:`, `Payment:`, `Reorderable:`). Our client tried to read that text as JSON, failed, and the controller turned the error into 502.
+
+### Solutions
+1. **Stable references:** the same user, connection and order get the same reference. A reference expires after 15 minutes without use (listing again extends it), with a hard limit of 2 hours. References are still cleared on disconnect, expiry and shutdown. The per-user cap never removes references that were just returned.
+2. **Plain text accepted only where needed:** the client accepts plain text only for `get_food_order_details`, and every other tool still needs structured data. A real Swiggy error (`isError`) is never parsed as an order.
+3. **Text parser** for the observed layout. It keeps status, time, items and order total. It drops the delivery address, payment method, reorder flag and image links. A status is set only if it is a known status word.
+4. Diagnostics show labels and value lengths only, never values.
+
+### Testing
+- `uv run pytest -q`: **203 passed** (185 + 18 new), three runs in a row.
+- `uv run alembic check`: no changes.
+
+### Pending Work
+- The parser depends on Swiggy's current text layout. Swiggy's docs say the text is "meant to be read, not parsed", so a format change could break it.
+
+## Debugging - Swiggy Order Details Failure
+
+### Task Given
+Find the exact reason the order details API still returned 502 with a fresh `order_ref`. Trace route, controller, service, reference store, adapter and MCP client. Inspect the real response safely, fix only the confirmed cause, and confirm a live HTTP 200.
+
+### Actual Root Cause
+- The request flow was correct. References are created by our backend and resolve to the right Swiggy order id. The tool name `get_food_order_details` and the argument `{"orderId": "<string>"}` match Swiggy's documentation.
+- The failure was in `SwiggyMcpClient._read_result`. The live server returns plain text with an empty `structuredContent`, not JSON. The client raised `SwiggyInvalidResponseError`, and `swiggy_error_to_http` turned it into 502.
+
+### Problems Faced
+- The code was rewound to an earlier state during the session, so the first fix was lost from disk.
+- Swiggy's documentation and its live behaviour do not match.
+
+### Solutions
+- Re-applied the confirmed fix: plain-text reading for this one tool only, and the text parser.
+- Re-applied the stable reference store.
+- Added regression tests that use the observed layout with fictional values.
+
+### Testing Results
+- Automated: **203 passed**.
+- **Live, confirmed from my server log:** two real `GET /api/v1/swiggy/orders/{order_ref}` calls returned **HTTP 200**, with a status found, one item and the order total read.
+- The identity check at that time only tested whether the requested order id appeared anywhere in the text. That was too loose, and it was replaced in Task 05B.
+
+### Pending Work
+- Strict order identity (done in Task 05B).
+
+## Task 05B - Campus Finds and Repeat-3 Verification
+
+### 1. Task Given
+Build Campus Finds: students voluntarily share a review of a dish they really bought. A review stays **pending** (visible only to its author) until the same dish from the same restaurant appears in at least **three separate delivered Swiggy orders**. Then it is **published** in the author's campus feed. Order identity checks also had to become strict. No rewards, orders or cart changes.
+
+### 2. Business Objective
+- Help students find affordable food they can trust: every published review is backed by three real purchases.
+- Make negative and positive reviews pass exactly the same check.
+- Show a possible way to encourage repeat Swiggy orders (see the reward proposal in section 13, which is **not** implemented).
+
+### 3. Work Completed
+- **Initial checks:**
+  - Read `work_done.md`, the order history, order details, reference store and verification code.
+  - Wrote the missing documentation for Tasks 04B, 04C, 05A, the 05A bug fix and the debugging task (above).
+  - Checked Swiggy's data rules before storing anything (see section 7).
+- **Strict order identity** (`adapter.py`, `order_models.py`):
+  - The order id is read only from the explicit header (`Order <id> - ...`) or from the documented JSON field `order.order_id`. It must exactly equal the requested id.
+  - A matching number anywhere else (for example inside an address) is ignored.
+  - A missing or different id means "not verified", and `GET /orders/{order_ref}` now also requires it.
+  - The old "id appears somewhere" log was replaced with `identity=confirmed / missing / mismatched`.
+- **Money** (`app/utils/money.py`):
+  - Uses `Decimal` and integer paise. Only amounts explicitly labelled `₹`, `Rs` or `INR` are converted (for example `₹112` becomes 11200 paise).
+  - Bare numbers are never converted, because their unit is unknown.
+- **New files:**
+  - `app/models/campus_find.py`, `app/schemas/campus_find_schema.py`, `app/repositories/campus_find_repository.py`
+  - `app/services/campus_find_service.py`, `app/services/repeat_purchase_service.py`
+  - `app/controllers/campus_find_controller.py`, `app/routes/campus_find_routes.py`
+  - `app/exceptions/campus_find_exceptions.py`, `app/dependencies/campus_find.py`
+  - Tests: `tests/test_campus_finds.py`, `tests/test_repeat_purchase_verification.py`, `tests/order_fakes.py`
+- **Changed files:**
+  - `app/main.py` (new router), `app/core/config.py` (new settings), `.env.example`
+  - `app/dependencies/order.py` (shared adapter builder)
+  - `app/controllers/swiggy_order_controller.py` (error mapper made public as `swiggy_error_to_http`)
+  - `app/services/swiggy_order_service.py` (`evaluate_purchase`: identity + status)
+  - The mock adapter, the adapter protocol and `order_models.py`
+- **New settings:**
+  - `PURCHASE_FINGERPRINT_SECRET` (required, at least 32 characters, no default). It was generated and added to `backend/.env` without being printed.
+  - `CAMPUS_FIND_VERIFY_COOLDOWN_SECONDS` (default 60).
+  - `CAMPUS_FIND_MAX_DETAIL_LOOKUPS` (default 15).
+
+### 4. Database Models and Migration
+- **Table `campus_finds`** holds the fields from the task:
+  - ids and foreign keys to users and campuses;
+  - the HMAC purchase fingerprint;
+  - restaurant and dish identity, quantity, safe `items` JSONB;
+  - money in paise, rating, review;
+  - status, verification flags and counts, method, reason, data source;
+  - timestamps.
+- **Check constraints:**
+  - rating 1-5; review 1-500 characters;
+  - status `pending` or `published`; data source `swiggy_live` or `mock`;
+  - known verification methods; quantity above 0; counts and money never negative; required count at least 3;
+  - "repeat verified" needs enough purchases;
+  - **the publication guard:** a row can be `published` only if it is repeat-verified, verified, has a count of at least the required count, is `swiggy_live`, has an order total and has `published_at`.
+- **Unique indexes, so there are no silent duplicates:**
+  - (user, restaurant, normalized dish name);
+  - (user, restaurant, item id) when the item id is known.
+- **Feed indexes:** (campus, published_at, id) and (campus, item price), both only for published rows.
+- **Deletion:** deleting a user deletes their reviews (`CASCADE`). Campuses with reviews cannot be deleted (`RESTRICT`).
+- **Migration** `4933bdfe7e95_create_campus_finds_table.py`: generated, read before use, and applied with `uv run alembic upgrade head`. It only creates the new table. Existing data was kept: 1 user and 1 campus both before and after.
+
+### 5. API Endpoints
+All endpoints need the NSUT Bites login.
+- `POST /api/v1/campus-finds`
+  - Body: `order_ref`, `dish_name` and/or `item_id`, `rating`, `review`, `share_confirmed: true`.
+  - Returns 201 whether the review is pending or published.
+  - Errors: 409 for a duplicate; 422 for invalid input or an unverifiable purchase (with a reason code); 404 for someone else's or an expired `order_ref`.
+  - Any extra field (price, count, status, campus, user) is rejected with 422.
+- `GET /api/v1/campus-finds`
+  - Shows published posts from your own campus only.
+  - Filters: `max_price_paise` (per-unit dish price; posts with an unknown price are excluded), `max_order_total_paise`, `min_rating`, `query`.
+  - `sort`: `latest`, `price_low_to_high` or `rating_high_to_low`.
+  - Paging with `limit` (1-50) and `offset`. Ordering is fixed: the id is the last sort key.
+- `GET /api/v1/campus-finds/me`: your own reviews, with an optional `status`. Each shows progress and a plain-English reason.
+- `GET /api/v1/campus-finds/{id}`: your own review, or a published one from your campus. Anything else gives 404.
+- `POST /api/v1/campus-finds/{id}/verify`
+  - Author only, needs a Swiggy connection, and has a cooldown (429 with `Retry-After`).
+  - The count is recalculated, never increased. A review that is already published is returned without calling Swiggy.
+- `PATCH /api/v1/campus-finds/{id}`: author only, and only `rating` and `review` can change.
+- `DELETE /api/v1/campus-finds/{id}`: author only. Returns 204 and deletes the stored evidence too.
+
+### 6. Repeat Purchase Verification Logic
+1. The student's `order_ref` is resolved with the existing reference store. It must belong to this user and their current Swiggy connection.
+2. The recent history (`get_food_orders`, at most 15, Swiggy's documented maximum) and the original order's details are fetched.
+3. The original order must:
+   - name exactly the requested order id;
+   - be delivered;
+   - have a reliable restaurant id (from the history entry or the documented JSON; if both are present they must agree);
+   - contain the selected dish exactly once (no ambiguous selection).
+4. Other orders from the **same restaurant** are fetched through their **own order details**, through one Swiggy session, one call at a time, at most 15 in total. History entries that are active or cancelled are skipped before fetching.
+5. **Dish matching:**
+   - The Swiggy item id is used first when both sides have one.
+   - Otherwise the exact normalized name is used: Unicode NFKC, lower case, trimmed, single spaces.
+   - There is no fuzzy matching. "Paneer Roll (Large)" is a different dish. Two lines with the same name, or conflicting item ids, do not count.
+   - The method used is saved.
+6. **What counts:** only distinct, identity-confirmed, delivered orders. Quantity never adds to the count.
+7. Everything happens within one account context. If the Swiggy connection changes during the run, the result is thrown away.
+8. **Re-verification:**
+   - The original order is found again by its **HMAC fingerprint** in the current account's history, and confirmed again.
+   - The count comes from that single scan only; counts from separate scans are never added together.
+   - If the original order is no longer in the recent history (or a different Swiggy account is connected), the review stays pending with `ORIGINAL_PURCHASE_NOT_ACCESSIBLE`.
+9. **Status update:**
+   - Below 3: `pending` with the real count.
+   - 3 or more: `published`, `repeat_purchase_verified = true`, `published_at` set to the current UTC time.
+   - The write is done under a row lock, and the count is replaced, not incremented.
+10. **Concurrency and transactions:**
+    - The database read transaction is ended before any Swiggy call, so no transaction is held open while waiting on the network.
+    - A manual verification "claims" its run with one atomic `UPDATE ... WHERE cooldown passed`.
+    - A duplicate submission is stopped by the unique indexes, and the user gets 409.
+11. A whole run has a 90-second limit; each Swiggy call also keeps its own 15-second timeout. A Swiggy timeout or outage stores a safe reason (`PROVIDER_TIMEOUT` or `PROVIDER_UNAVAILABLE`) and returns 504 or 502. The review stays pending and no count is invented.
+
+### 7. Swiggy MCP Usage
+- **Tools used, all read-only:** `get_addresses`, `get_food_orders`, `get_food_order_details`. No cart, order or payment tool exists in the allow-list.
+- **Swiggy's data rules, checked on the builder documentation pages "Data and compliance", "Access", "Rate limits", "Brand guidelines" and "Read tool results":**
+  - Tool responses are to be treated as personal data.
+  - Data should not be kept "longer than needed to serve the current session" **unless you have your own lawful basis and user consent**. Campus Finds therefore requires explicit consent (`share_confirmed: true`) and stores only the minimum.
+  - Swiggy asks that user identifiers be hashed at rest. We store only HMAC fingerprints, never raw order ids.
+  - Derived data must be deleted on request. Authors can delete a review and its evidence.
+  - Swiggy asks for "Powered by Swiggy" with no endorsement claims. Responses include a neutral attribution line.
+  - Production use needs Swiggy's approval, and a Data Processing Agreement if data is processed outside India. **This project is a local prototype only.**
+  - Swiggy publishes no exact rate limits. Calls are bounded as described above.
+- Swiggy's docs say the text output is "meant to be read, not parsed". The live server returns only text for order details, so we parse it. This is a known risk.
+
+### 8. Privacy and Security
+- **Never stored or returned:**
+  - raw Swiggy order ids, addresses, phone numbers, customer ids, payment information;
+  - Swiggy tokens;
+  - raw provider responses;
+  - fingerprints and student emails.
+- **What is stored:** only the selected dish's name, quantity and veg flag, plus historical amounts.
+- The user and campus always come from the logged-in user's database record, never from the request.
+- Every feed and read query is limited to the student's campus. Pending reviews are visible only to their authors; other students get 404.
+- Logs contain only reason codes and `identity=confirmed/missing/mismatched`, never order data.
+- Campus membership is **not** verified yet. Being registered with a campus does not make someone a "verified student", and the API does not claim that.
+
+### 9. Problems Faced
+1. Swiggy's live order details have no item ids and no restaurant id, only text.
+2. Prices in the text might be per line, not per unit.
+3. Swiggy's data rules limit keeping order data.
+4. Long Swiggy calls could keep a database transaction open.
+5. During testing:
+   - a fake "second account" reused the first account's order ids;
+   - the fake world silently reconnected a "disconnected" student;
+   - an old test stub returned order details without an identity.
+
+### 10. Solutions
+1. Restaurant identity comes from the history entry of the same account. Dish identity uses exact normalized names when item ids are missing.
+2. `item_price_paise` is stored only when the quantity is 1. Otherwise it is `null`, and the line price is never divided.
+3. Explicit consent, minimal fields, HMAC fingerprints, deletion support and local-only use.
+4. The read transaction is ended before Swiggy calls, and results are written afterwards in a short, locked transaction.
+5. Fixed the test fakes so they behave like the real world (unique order ids per account; a disconnected student stays disconnected), and updated the stub to state its order identity. The application code was correct in each case.
+
+### 11. Testing Results
+- `uv run pytest -q`: **320 passed**, run twice. That is the 203 earlier tests plus 117 new ones:
+  - 58 in `test_repeat_purchase_verification.py`
+  - 59 in `test_campus_finds.py`
+- The new tests cover all 44 required scenarios. Examples:
+  - counts of 1, 2 and 3; immediate publication; pending becoming published;
+  - quantity counting once; duplicate order ids;
+  - other restaurant, other dish and variant names; exact normalized names; item ids; ambiguous items;
+  - cancelled, refunded, undelivered and unknown statuses;
+  - missing and mismatched identity; another user's and expired references;
+  - mock data; no count inflation; account and connection changes; original order no longer accessible; timeouts;
+  - duplicates; positive and negative ratings; visibility; campus isolation;
+  - budget filters, unknown prices, sorting and paging; missing discount; paise conversion;
+  - validation; consent; edit and delete rules; immutability; concurrent submissions; privacy; forged fields;
+  - no rewards or orders.
+- `uv run alembic check`: "No new upgrade operations detected."
+- The live-mode server on port 8001 started with the real `.env`. `/health` was OK and `GET /api/v1/campus-finds` without a login gave 401.
+- **Live Campus Finds was NOT verified yet.** No real Swiggy order has been used to create a Campus Find. All Repeat-3 results above are **simulated** with fictional test data.
+- **Live strict identity was NOT confirmed yet.** The new header-based check needs one real order details call to confirm `identity=confirmed` in the server log.
+
+### 12. Manual Testing Instructions
+Setup:
+1. Run the server in live mode: `SWIGGY_MCP_MODE=live uv run uvicorn app.main:app --port 8001` in `backend`.
+2. Open http://localhost:8001/docs and log in.
+3. Connect Swiggy with `POST /api/v1/swiggy/connect`, then check `GET /api/v1/swiggy/status`.
+4. Call `GET /api/v1/swiggy/orders?limit=15` and pick a **delivered** order, noting its `order_ref`.
+5. **Only continue if you agree to share that purchase with your campus.**
+
+- **Scenario A (bought once):** `POST /api/v1/campus-finds` with the `order_ref`, the exact `dish_name` shown in `GET /api/v1/swiggy/orders/{order_ref}`, a rating, a review and `share_confirmed: true`. Expected: 201, `pending`, `verified_purchase_count: 1`.
+- **Scenario B (bought twice):** if the same dish from the same restaurant is in two delivered orders, create the review (or re-verify it with `POST /api/v1/campus-finds/{id}/verify`). Expected: `pending`, count 2.
+- **Scenario C (bought three times):** expected `published`, `repeat_purchase_verified: true`, `published_at` set.
+- **Scenario D:** log in as another student on the same campus and call `GET /api/v1/campus-finds`. Published posts appear; pending ones do not, and `GET /api/v1/campus-finds/{id}` of a pending post gives 404.
+- **If no real repeat purchases exist:** do **not** place orders to test this. Run `uv run pytest tests/test_campus_finds.py tests/test_repeat_purchase_verification.py -v`. These tests show every state change with fictional, **simulated** data. That is not a real Swiggy verification.
+- **Mock mode** (`SWIGGY_MCP_MODE=mock`): reviews can be created for a demo, but they always stay `pending` with `data_source: mock`, and verifying them returns 409.
+
+### 13. Future Swiggy Reward Proposal (not implemented)
+- **The idea:** once a student completes Repeat-3 verification, Swiggy could offer a small, approved reward for an authentic, useful and non-duplicate review. The reward must **not** depend on giving a positive rating.
+- **Possible outcomes:** more reviews, more trust in affordable food discovery, more repeat orders, better discovery of restaurant partners, and better student engagement and retention.
+- These are **business hypotheses to test, not measured results**.
+- Nothing is implemented: no wallets, balances, transfers, coupons, redemption or "Swiggy cash".
+- A real reward would need Swiggy's authorization, business approval and a cost-effective incentive policy. Swiggy's rules also forbid "manipulating order flows, incentives, or ranking systems", so any reward would need Swiggy's own design.
+
+### 14. Current Limitations
+- Only the **most recent 15 orders** can be checked, so older purchases are not seen.
+- If the original order leaves the recent history, the review cannot be re-verified and stays pending.
+- Live order details are parsed from **text**, so a layout change at Swiggy could break parsing. Identity checks then fail safely: nothing is verified.
+- The text format has no item ids and no discount, so `discount_paise` is usually `null` and `item_price_paise` is set only for quantity 1.
+- Swiggy connections are kept in memory and lost on restart. This is a local, single-worker prototype.
+- Campus membership is not verified.
+- Restaurant names come from the order history and may be missing.
+
+### 15. Pending Work
+- Run one live order details call to confirm the strict header identity (`identity=confirmed`).
+- Create one real Campus Find with explicit consent from a real delivered order.
+- Campus membership verification.
+- Production requirements from Swiggy: approval, a DPA if needed, and "Powered by Swiggy" in the frontend.
+- Out of scope here: helpful votes, trending, rewards, Campus Drops, group ordering, payments and the frontend.
+
+## Task 05C - Helpful Votes and Trending Campus Finds
+
+### Task Given
+Let students mark published Campus Finds from their own campus as "helpful", and use these votes to add two new feed sorts: **Most Helpful** and **Trending** (votes from the last 7 days). Rules:
+- one vote per student per review;
+- no voting on your own review or on pending reviews;
+- students can remove their own vote;
+- no Swiggy calls, no rewards, and no effect on Swiggy ratings or rankings.
+
+### Status Check Before Starting
+- **My port-8001 server log:** no live order-details call had been made since the last restart, so the strict header identity (`identity=confirmed`) is still **not confirmed from my log**.
+- **The database:** it contains **one Campus Find with `data_source = swiggy_live`**, status **pending**, with **2** verified purchases. It was created after Task 05B through a server whose log I cannot see.
+  - This suggests that a real create passed the strict identity and delivered-status checks.
+  - Repeat-3 **publication has still not happened with real data**: no live review has reached 3 purchases.
+- No real orders were placed for testing.
+
+### Work Completed
+- **New files:**
+  - `app/models/campus_find_vote.py`: the `CampusFindVote` model.
+  - `app/schemas/campus_find_vote_schema.py`: `HelpfulVoteResponse` (`helpful_count`, `is_helpful_by_me`).
+  - `app/repositories/campus_find_vote_repository.py`:
+    - vote queries (insert if allowed, remove, summary);
+    - shared SQL pieces for vote counts, reused by the feed query.
+  - `app/services/campus_find_vote_service.py`: the voting rules and transactions.
+  - `app/controllers/campus_find_vote_controller.py`: HTTP error mapping.
+  - `tests/test_campus_find_votes.py`: 24 tests.
+  - Migration `migrations/versions/087298c61366_create_campus_find_votes_table.py`.
+- **Changed files:**
+  - `app/routes/campus_find_routes.py`: the two new routes were added to the **existing** Campus Finds router. No second router was created.
+  - `app/repositories/campus_find_repository.py`:
+    - the feed and "my reviews" queries now return vote numbers in the same SQL query;
+    - new sorts `most_helpful` and `trending`.
+  - `app/services/campus_find_service.py`:
+    - every response now includes `helpful_count` and `is_helpful_by_me`;
+    - pending reviews always show 0 and false;
+    - new constant `TRENDING_WINDOW = 7 days`.
+  - `app/schemas/campus_find_schema.py`: two new sort values; the two new response fields (existing fields unchanged).
+  - `app/controllers/campus_find_controller.py`: the error mapper is now public (`campus_find_error_to_http`) so the vote controller reuses it, and two new errors were added.
+  - `app/exceptions/campus_find_exceptions.py`: `SelfVoteNotAllowedError`, `CampusFindNotPublishedError`.
+  - `app/dependencies/campus_find.py`: new `get_campus_find_vote_service`. It does **not** build anything Swiggy-related.
+  - `app/models/__init__.py`: exports `CampusFindVote`.
+  - `tests/test_campus_finds.py`: two small updates (the service now also receives the vote repository; the "tables that exist" check now includes `campus_find_votes`).
+
+### Database Changes
+- **New table `campus_find_votes`:**
+  - `id` (UUID primary key);
+  - `campus_find_id` (required; `ON DELETE CASCADE`);
+  - `user_id` (required; `ON DELETE CASCADE`);
+  - `created_at` (timezone-aware, set by the database).
+- **Unique constraint** `uq_campus_find_votes_find_user` on (`campus_find_id`, `user_id`): one student can never have two votes on one review, even with simultaneous requests. Its index (review first) is also used to count a review's votes and to check "did I vote?".
+- **Index** `ix_campus_find_votes_find_created` (`campus_find_id`, `created_at`): counts a review's recent votes for trending.
+- **Index** `ix_campus_find_votes_user_created` (`user_id`, `created_at`): a student's own votes, and fast clean-up when a user is deleted.
+- **Migration** `087298c61366`:
+  - It was generated, read before use, and only creates the new table and its indexes.
+  - It was applied with `uv run alembic upgrade head`.
+  - After the upgrade: users = 1, campuses = 1 (the same as recorded after Task 05B), campus_finds = 1, campus_find_votes = 0. No existing row was changed or deleted.
+
+### API Endpoints
+Both endpoints need the NSUT Bites login. The user and campus always come from the login, never from the request. There is no request body.
+- **`PUT /api/v1/campus-finds/{id}/helpful`** marks a review as helpful and returns `200 {"helpful_count": N, "is_helpful_by_me": true}`.
+  - Calling it again changes nothing: there is still exactly one vote.
+  - `404`: the review does not exist, is from another campus, or is someone else's pending review. All of these look the same, so nothing is revealed.
+  - `403 SELF_VOTE_NOT_ALLOWED`: your own review.
+  - `409 CAMPUS_FIND_NOT_PUBLISHED`: your own pending review.
+- **`DELETE /api/v1/campus-finds/{id}/helpful`** removes **your own** vote and returns `200 {"helpful_count": N, "is_helpful_by_me": false}`.
+  - Repeating it, or calling it without ever voting, is not an error.
+  - Other students' votes are never touched.
+- **Existing endpoints** (`GET /api/v1/campus-finds`, `GET /me`, `GET /{id}`, and the answers of create, verify and edit) now also return:
+  - `helpful_count`: counted from real vote rows; always 0 for pending reviews;
+  - `is_helpful_by_me`.
+- **Not exposed:** who voted (no voter ids, emails or vote ids).
+- **Not accepted from the app:** `helpful_count`. Editing a review with it gives 422.
+
+### Trending Logic
+- **`sort=most_helpful`:** total helpful votes (high to low), then publication time (newest first), then review id.
+- **`sort=trending`:** helpful votes created **in the last 7 days** (high to low), then publication time (newest first), then review id.
+  - Older votes do not change the trending order, but they still count in `helpful_count` and in `most_helpful`.
+- **Existing behaviour kept:** the sorts `latest`, `price_low_to_high` and `rating_high_to_low`, the budget, rating and search filters, and `limit`/`offset` paging all work as before, and together with the new sorts.
+- **How it is calculated:**
+  - All counting and sorting happens **in PostgreSQL**, in the same query that loads the page, so there is no extra query per post (no N+1).
+  - A test checks that the feed sends the same number of SQL statements for 2 posts as for 6.
+- **Limits of what it affects:**
+  - This is a simple vote count, with no machine learning.
+  - It only orders our own Campus Finds feed. It does not change Swiggy ratings, Swiggy rankings or anything else on Swiggy, and no Swiggy call is made.
+- No reward, cash or incentive is linked to votes.
+
+### Problems Faced
+1. A vote request could arrive while the review is being deleted, or two vote requests from the same student could arrive at the same moment.
+2. The feed needed vote counts for every post without one extra query per post.
+3. Vote numbers had to appear in all existing responses without breaking any existing field or endpoint.
+4. While applying the migration, my small row-count script failed with `No module named 'app'`. Python looks for imports next to the script, and the script was saved outside `backend/`. The migration itself applied correctly, but the "before" count of that run was lost.
+
+### Solutions
+1. **The vote is stored with one SQL statement, `INSERT ... SELECT ... ON CONFLICT DO NOTHING`:**
+   - it inserts only if the review is published, repeat-verified, in the student's campus and written by someone else;
+   - it ignores a vote that already exists.
+   - **Simultaneous requests:** PostgreSQL's unique index lets only one vote exist.
+   - **Review deleted at the same moment:** the student gets 404 instead of an error.
+   - The service also checks the same rules first, so the student gets a clear error message.
+2. **Counting in the database:** the vote counts and "did I vote?" are SQL subqueries inside the feed query. Trending uses a count limited to the last 7 days.
+3. **Existing responses:**
+   - `helpful_count` and `is_helpful_by_me` were added with safe defaults;
+   - the error mapper was shared instead of copied;
+   - only two lines of the old tests needed updating.
+4. **The failed count script:**
+   - I explained the failure, then re-ran the count with `PYTHONPATH=.`;
+   - I compared the result with the counts recorded after Task 05B (1 user, 1 campus);
+   - the migration only contains `CREATE TABLE` and `CREATE INDEX`, so it cannot change existing rows.
+
+### Testing Results
+- `uv run pytest tests/test_campus_find_votes.py -q`: **24 passed**.
+- `uv run pytest -q` (full suite): **344 passed**, run twice. That is the 320 earlier tests plus 24 new ones, so all previous endpoints still pass their tests.
+- `uv run alembic check`: "No new upgrade operations detected." `uv run alembic current`: `087298c61366 (head)`.
+- **Port-8001 server, restarted with the new code:**
+  - `/health` OK;
+  - `PUT` and `DELETE /api/v1/campus-finds/{id}/helpful` without login return **401**;
+  - Swagger lists both endpoints and the sorts `most_helpful` and `trending`.
+- **The new tests cover all 20 required scenarios:**
+  - a successful vote, login required, a repeated PUT, a self-vote, a pending review, another campus;
+  - removing a vote, removing it again, not removing another student's vote, several voters;
+  - exact counts, `is_helpful_by_me` for each viewer;
+  - most-helpful and trending sorts, 7-day-old votes, sorts with budget filters, paging;
+  - duplicate votes blocked by the database, review deletion deleting votes, no voter data exposed.
+- **They also cover:**
+  - unknown review ids;
+  - deleting a student deleting their votes;
+  - pending reviews always showing 0 votes;
+  - `helpful_count` refused from the app;
+  - voting working with no Swiggy service at all;
+  - no N+1 queries.
+- **Honest limitation, simultaneous requests:**
+  - The tests check that the database refuses a duplicate vote, and that repeating the "insert if missing" statement adds nothing.
+  - They do **not** start two real database connections at the same time. The test setup keeps all data inside one rolled-back transaction, so a second connection could not see it.
+  - The protection against true simultaneous requests is PostgreSQL's unique index together with `ON CONFLICT DO NOTHING`.
+- **Test data:** all of it was fictional and rolled back after each test. The published posts in these tests are fictional test rows inserted directly by the tests, used only to set up the test. They do not go through, or bypass, the application's Repeat-3 check.
+
+### Manual Testing Instructions
+Setup:
+1. Run `uv run uvicorn app.main:app --port 8001` in `backend`. Voting does not need Swiggy, so mock or live mode both work. My port-8001 server is already running the new code.
+2. Open http://localhost:8001/docs.
+3. Create two students **on the same campus** with `POST /api/v1/auth/register` (use the same `campus_slug`), for example Student A and Student B.
+4. Log in as each with `POST /api/v1/auth/login`, and use the **Authorize** button with that student's token.
+
+**If Student A has a real published review** (one that passed Repeat-3 with real purchases):
+1. As Student B, call `GET /api/v1/campus-finds` and copy the review's `id`.
+2. As Student B, call `PUT /api/v1/campus-finds/{id}/helpful`. Expected: `helpful_count` goes up by 1 and `is_helpful_by_me: true`.
+3. As Student B, call the same PUT again. Expected: `helpful_count` stays the same.
+4. As Student B, call `DELETE /api/v1/campus-finds/{id}/helpful`. Expected: `helpful_count` goes down by 1 and `is_helpful_by_me: false`. Calling it again still returns 200.
+5. As Student A, call `PUT` on the same review. Expected: `403 SELF_VOTE_NOT_ALLOWED`.
+6. Call `GET /api/v1/campus-finds?sort=most_helpful` and `?sort=trending`. Each item shows `helpful_count` and `is_helpful_by_me`.
+
+**If no real published review exists** (currently the only live review is still pending with 2 purchases):
+- Do **not** publish a mock or hand-edited review as genuine, and do not place orders.
+- In Swagger, you can still check the protections:
+  - Student B voting on Student A's **pending** review gets `404`;
+  - Student A voting on their own pending review gets `409 CAMPUS_FIND_NOT_PUBLISHED`;
+  - calling the endpoints without logging in gives `401`.
+- To see the full vote flow with fictional data, run `uv run pytest tests/test_campus_find_votes.py -v` in `backend`. These tests show every step (vote, repeat, remove, counts, most helpful, trending) with **simulated** test data that is rolled back afterwards.
+
+### Pending Work
+- No real published Campus Find exists yet, so helpful votes have not been tried on a real published review. The voting itself does not depend on Swiggy.
+- The live strict identity still needs one order-details call on my port-8001 server to show `identity=confirmed` in the log.
+- A real two-connection concurrency test would need committed test data. That was avoided to keep the local database clean.
+- Out of scope here: Campus Drops, payments and rewards, frontend, automatic Swiggy order monitoring.
+
+## Task 06 - Campus Drop and Scheduled Pickup Slots
+
+### 1. Task Given
+Build Campus Drop: scheduled pickup slots where students of one campus who want food from the same restaurant join a common pickup time and place. An operator creates pickup points and drops. Students join or leave before the booking cutoff. After the cutoff, an operator finalizes the drop.
+
+The revised rule applies throughout: **a drop is never cancelled because too few students joined.** Every non-empty drop goes ahead.
+
+This is a local prototype. No real Swiggy order, delivery, payment or group fulfilment happens.
+
+### 2. Business Objective
+- Group students' demand into fewer, scheduled deliveries, which could lower the delivery cost per student in the future (see section 14).
+- Never take away a student's chance to order just because fewer people joined. One student is enough for the drop to go ahead.
+
+### 3. Work Completed
+- **Initial checks:**
+  - Read `work_done.md` and the models, authentication and repositories.
+  - Confirmed the Alembic head was `087298c61366` (Task 05C) and that no Campus Drop code, table or migration existed.
+  - `users.role` already allowed `student`, `operator` and `admin`, and registration always creates `student` (a `role` field in the request is rejected). That role is used for operator permissions.
+- **New files:**
+  - Models: `app/models/campus_pickup_point.py`, `app/models/campus_drop.py`, `app/models/campus_drop_participant.py`.
+  - Schemas: `app/schemas/campus_pickup_point_schema.py`, `app/schemas/campus_drop_schema.py`.
+  - Repositories: `app/repositories/campus_pickup_point_repository.py`, `app/repositories/campus_drop_repository.py`, `app/repositories/campus_drop_participant_repository.py`.
+  - Services:
+    - `app/services/campus_pickup_point_service.py` and `app/services/campus_drop_service.py`;
+    - `app/services/campus_actor.py`: who is asking (user, campus, role and time zone, all from the login), plus the operator check.
+  - Controllers: `app/controllers/campus_pickup_point_controller.py`, `app/controllers/campus_drop_controller.py`.
+  - Routes: `app/routes/campus_pickup_point_routes.py`, `app/routes/campus_drop_routes.py`.
+  - `app/exceptions/campus_drop_exceptions.py`, `app/dependencies/campus_drop.py`.
+  - `app/utils/text.py`: name normalization (NFKC, lower case, single spaces).
+  - Scripts:
+    - `app/scripts/seed_campus_drops.py`: the predefined pickup points (and optional demo drops), safe to re-run;
+    - `app/scripts/create_demo_operator.py`: a new operator account, only with explicit approval.
+  - Migration `migrations/versions/125c8d14f9ad_create_campus_drop_tables.py`.
+  - Tests: `tests/test_campus_drops.py` (56 tests), `tests/test_campus_drop_concurrency.py` (3 tests).
+- **Changed files:**
+  - `app/main.py`: two new routers.
+  - `app/models/__init__.py`: the three new models.
+  - `app/core/config.py`: `CAMPUS_DROP_MAX_CAPACITY`, default 50, at most 100.
+  - `tests/test_campus_finds.py`: the "which tables exist" check now lists the three new tables. They are not reward, payment or order tables.
+
+### 4. Database Models
+- **`campus_pickup_points`:** id, campus, name, normalized name, description, latitude, longitude, `is_active` (default true), timestamps.
+  - Latitude must be -90 to 90 and longitude -180 to 180 (checked both in the API and in the database). Coordinates are stored as exact decimals with 6 places.
+  - **Unique** (campus, normalized name): "Main Gate Pickup" and " main  GATE pickup " count as the same name on one campus.
+- **`campus_drops`:**
+  - **Fields:**
+    - campus, pickup point;
+    - restaurant id, name and source (`demo`, `operator_configured` or `swiggy_live`);
+    - title;
+    - `booking_cutoff`, `pickup_start`, `pickup_end` (all `timestamptz`, stored in UTC);
+    - `target_participants`, `capacity`;
+    - status (`open`, `locked`, `closed_empty`, `cancelled`), `cancellation_reason`;
+    - `created_by`, timestamps, `locked_at`.
+  - **Checks in the database:**
+    - target > 0;
+    - capacity ≥ target;
+    - capacity ≤ 100 (a hard ceiling; the configurable limit `CAMPUS_DROP_MAX_CAPACITY`, default 50, is enforced by the API);
+    - cutoff < pickup start < pickup end;
+    - a cancellation reason is present exactly when the status is `cancelled`;
+    - a `locked` drop always has `locked_at`.
+  - **Same-campus pickup point:** the drop points to (pickup point id, campus id) **together**, so PostgreSQL itself refuses a pickup point from another campus.
+  - **No duplicate active slots:** a partial unique index allows only one `open` or `locked` drop for the same restaurant, pickup point and pickup window. A cancelled or closed drop frees the slot.
+  - **Indexes:** (campus, pickup start, id) for listing; (campus, status) for status filtering.
+  - **Restaurant source:** set by the backend, never by the client. Drops created through the API are `operator_configured`, the seed script uses `demo`, and `swiggy_live` is reserved until a verified Swiggy lookup exists.
+- **`campus_drop_participants`:** id, drop, user, status (`joined` or `left`), `joined_at`, `left_at`.
+  - **Unique** (drop, user): one row per student per drop. Leaving marks the row `left`; rejoining sets the same row back to `joined`.
+  - Only `joined` rows count as participants. A partial index makes that count fast.
+  - Deleting a drop or a user deletes their participation rows (`CASCADE`).
+- **Migration `125c8d14f9ad`:**
+  - One new migration, generated, read before use, and applied.
+  - It only creates the three tables and their constraints and indexes.
+  - **Row counts before and after:** users 2, campuses 1, campus_finds 1, campus_find_votes 0, all unchanged. The new tables started empty.
+
+### 5. API Endpoints
+All endpoints need the NSUT Bites login. The user, campus and role always come from the logged-in user's database record, never from the request. Request bodies reject unknown fields, so forged `participant_count`, `remaining_capacity`, `status`, `restaurant_source`, `campus_id` and similar fields are refused with 422.
+
+**Students:**
+- `GET /api/v1/campus/pickup-points`: active pickup points of your campus.
+- `GET /api/v1/campus-drops`: drops of your campus, soonest pickup first.
+  - **Filters:** `status`, `restaurant_id`, `pickup_point_id`. **Paging:** `limit` (1-50), `offset`.
+  - **Each drop includes:**
+    - id, title, restaurant fields, `pickup_point`;
+    - the times in UTC, **plus** `booking_cutoff_local`, `pickup_start_local` and `pickup_end_local` in Asia/Kolkata (and `timezone`);
+    - `participant_count`, `target_participants`, `target_reached`, `capacity`, `remaining_capacity`;
+    - `status`, `status_message`, `booking_open`, `is_joined_by_me`, `can_join`;
+    - `is_simulated: true` and a `simulation_notice`.
+- `GET /api/v1/campus-drops/me`: the drops you are currently in. It is declared before `/{id}`.
+- `GET /api/v1/campus-drops/{id}`: one drop of your campus. Other campuses get 404.
+- `POST /api/v1/campus-drops/{id}/join`: join before the cutoff if a place is free.
+  - Joining again changes nothing.
+  - Errors: 409 `CAMPUS_DROP_FULL`, `BOOKING_CUTOFF_PASSED`, `DROP_LOCKED`, `DROP_CANCELLED` or `DROP_CLOSED_EMPTY`.
+- `POST /api/v1/campus-drops/{id}/leave`: leave before the cutoff and free your place. Leaving again, or without having joined, returns 200 and frees nothing more.
+
+**Operators or admins, only within their own campus** (students get 403 `OPERATOR_REQUIRED`; other campuses get 404):
+- `POST /api/v1/campus/pickup-points`: add a proposed pickup point. A duplicate name gives 409.
+- `POST /api/v1/campus-drops`: create a drop at an **active** pickup point of your campus.
+  - All times must include a time zone (for example `+05:30` or `Z`) and are stored in UTC.
+  - The cutoff must be in the future.
+  - Errors: 409 for an inactive pickup point or a duplicate active slot; 404 for another campus's pickup point.
+- `POST /api/v1/campus-drops/{id}/finalize`: see section 6. It makes no Swiggy call.
+- `POST /api/v1/campus-drops/{id}/cancel` with `{"reason": "..."}` (10-300 characters): exceptional operational cancellation only.
+
+**Privacy:** responses contain only counts. No participant names, emails, ids or `created_by` are returned.
+
+### 6. Pickup Slot Lifecycle
+1. **`open`, before the cutoff:** students can join and leave.
+2. **`open`, after the cutoff:**
+   - Joining and leaving are refused (`BOOKING_CUTOFF_PASSED`). The current time is always checked, so an out-of-date `open` status can never let anyone in.
+   - `booking_open` and `can_join` are `false`, and the status message says the drop is waiting for finalization.
+   - Reading drops (GET) never changes the database.
+3. **Operator finalizes** (only after the cutoff; before it, the answer is 409 `BOOKING_CUTOFF_NOT_REACHED`):
+   - **1 or more participants**, and the pickup window not yet over: the drop becomes **`locked`** with `locked_at` set, and goes ahead with **all** participants, even if the target was not reached.
+   - **0 participants:** the drop becomes **`closed_empty`**. No order coordination is needed.
+   - **Participants, but the pickup window already ended:** refused with 409 `PICKUP_WINDOW_EXPIRED` and a clear message. The drop is **not** locked and stays `open`. The operator can cancel it with an operational reason. An expired window is never treated as a successful delivery.
+   - **Repeating finalize** is safe: a locked or closed drop is returned unchanged ("already finalized"), with the same `locked_at`.
+   - A **cancelled** drop cannot be finalized (409).
+4. **`cancelled`:**
+   - Only by an operator, with a reason, for exceptional operational problems. It is allowed from `open` or `locked`.
+   - Cancelling twice gives 409 `DROP_ALREADY_CANCELLED`. Cancelling a `closed_empty` drop gives 409.
+   - Nothing cancels a drop automatically.
+5. **"Locked" means booking is closed, nothing more.** The response says plainly that no Swiggy order was placed and no delivery partner was assigned.
+
+### 7. Revised Participation Rules
+- **`target_participants` is an efficiency goal, not a fulfilment requirement.** It is the number of students that would make a delivery efficient. Missing it never stops the drop.
+- `capacity` is the maximum. `remaining_capacity = capacity - participant_count`.
+- `target_reached = participant_count >= target_participants`, shown for information only.
+- **The business example (target 10, capacity 15):**
+  - 1, 3, 10 or 15 students: locked, going ahead with exactly those students;
+  - 0 students: `closed_empty`.
+- There is no `min_participants` field and no "cancel for low demand" rule anywhere. Every response carries a `target_note` that says so.
+- Joining records **ordering intent** only. It is not an order or a payment.
+
+### 8. Concurrency Protection
+- **Short, locked transactions:** join, leave, finalize and cancel each lock **only that drop's row** (`SELECT ... FOR UPDATE`) in a short transaction. Inside it they:
+  1. check the status and the cutoff;
+  2. count the `joined` rows;
+  3. create or update the participant row;
+  4. commit.
+- **What waits and what doesn't:** requests for the same drop take turns, while other drops and the rest of the table are not blocked. No Swiggy call is ever made, so no lock waits on the network.
+- **Duplicates:** the unique (drop, user) constraint stops duplicate participant rows, and the partial unique index stops duplicate active slots.
+- **Real simultaneous testing:**
+  - The tests create a **temporary, separate database** with a random name, build the tables in it, and run threads with **independent connections** that start at the same moment.
+  - Afterwards only that temporary database is deleted. Real data and real students are never touched; I checked that no temporary database was left behind.
+  - Each capacity check pauses briefly after counting, to make a race as likely as possible.
+  - **Results:**
+    - 12 students racing for 3 places: exactly 3 joined and 9 got "full";
+    - capacity 10 with 9 already in, 2 students at once: exactly 1 joined;
+    - 5 simultaneous joins by the same student: one row.
+  - **Proof that the lock matters:** a one-off throwaway check (not part of the project) ran the same race **without** the row lock, and 12 students got into a drop with capacity 3. With the lock, exactly 3 got in.
+
+### 9. Problems Faced
+1. There was no Campus Drop code yet, and the first message was only an update to an unseen Task 06 prompt.
+2. An expired pickup window had to be refused without being shown as a successful delivery.
+3. The normal test setup (one rolled-back transaction) cannot test truly simultaneous requests.
+4. Two new tests failed at first:
+   - the privacy test searched for the text `participants"`, which also appears in the normal field `"target_participants"`;
+   - in the authorization test, a service rollback also undid the test's not-yet-committed "make this user an operator" change, so the second request came from an ordinary student (403 instead of 404).
+5. Two of my own shell commands misbehaved:
+   - a `grep` with an unquoted `*.py` (zsh expanded it itself);
+   - an endpoint check that relied on word splitting, which zsh does not do, so it sent broken requests and got 400.
+
+### 10. Solutions
+1. I stopped and asked for the full Task 06 prompt instead of guessing, then built everything from it, with the revised rules built in from the start. Since nothing had been migrated before, one clean new migration was enough.
+2. Finalize returns 409 `PICKUP_WINDOW_EXPIRED` with a clear message and leaves the drop `open`, so the operator can cancel it with an operational reason. An empty drop can still be closed as `closed_empty`.
+3. A separate concurrency test file uses its own temporary database (section 8). Removing the lock in a one-off check showed that the test really catches an overfill.
+4. Both failures were test mistakes; the application code was correct.
+   - The privacy test now searches for the exact key `"participants"`.
+   - The test helpers now commit their setup data. In tests a commit only ends a savepoint, so everything is still rolled back after each test.
+5. I quoted the pattern, and rewrote the check with a small function that passes the method and path separately. All 9 endpoints then correctly returned 401 without a login.
+
+### 11. Testing Results
+- `uv run pytest -q` (full suite): **403 passed**, run twice. That is the 344 earlier tests plus 59 new ones (56 in `test_campus_drops.py`, 3 in `test_campus_drop_concurrency.py`). The concurrency tests also passed in several more separate runs.
+- `uv run alembic check`: "No new upgrade operations detected." `uv run alembic current`: `125c8d14f9ad (head)`.
+- **The tests cover all 42 required scenarios.** Examples:
+  - pickup point creation, duplicates, coordinates, permissions, campus isolation;
+  - drop creation with invalid times, target and capacity; inactive or other-campus pickup points;
+  - join, repeated join, full, after the cutoff, locked, cancelled, other campus;
+  - leave, released place, repeated leave, rejoin, leave after the cutoff; counts and remaining places;
+  - finalization with 0, 1, 2 (target 5), 5 (target 5) and 7 (target 5) students, plus the business example (3 students, target 10, capacity 15);
+  - finalization before the cutoff, expired window, repeated finalization; unauthorized finalize and cancel; operational cancellation;
+  - real concurrent joins; `/me`; filters and paging; time zones (input in `+05:30`, stored as UTC, shown in both); duplicate active slots;
+  - no private participant data; no Swiggy calls (the Swiggy client was set to fail the test if used); no order, cart or payment tables.
+- **Also tested:**
+  - GET never changes the status;
+  - the seed script is safe to repeat, never overwrites, and creates no participants;
+  - the operator script refuses to run without `--i-approve`.
+- **Port-8001 server, restarted with the new code:** `/health` OK; all 9 new endpoint calls return 401 without a login; Swagger lists every route.
+- **What was not tested:** the seed script and the operator script were **not** run against the real local database. That is left to the user's decision (see section 12).
+
+### 12. Swagger Testing Instructions
+Use local demo accounts and fictional data only. Nothing here places an order.
+
+1. **Make an operator** (only if you approve). In `backend`, run:
+   `uv run python -m app.scripts.create_demo_operator --email demo-operator@example.com --i-approve`
+   - It asks for a password twice (at least 15 characters) and creates a **new** operator account on the NSUT campus.
+   - It never promotes an existing student and refuses an email that already exists.
+2. The three predefined pickup points are added with `uv run python -m app.scripts.seed_campus_drops` (see Task 06A; already done on the local database). Add `--with-demo-drops` only if you also want 3 fictional demo drops. It is safe to run again: nothing is added twice and nothing existing is changed.
+3. **Register two students on NSUT** (Student A and Student B) with `POST /api/v1/auth/register` and `"campus_slug": "nsut"`.
+4. Open http://localhost:8001/docs. Log in with `POST /api/v1/auth/login` and use **Authorize** with the right token for each step.
+5. **As any logged-in student or operator:** `GET /api/v1/campus/pickup-points` and copy the id of, for example, "Main Gate Pickup". (Creating a new point is still possible:) **As the operator:** `POST /api/v1/campus/pickup-points` with `{"name": "Main Gate Pickup", "description": "Collect food near the gate", "latitude": 28.0, "longitude": 77.0}`. These coordinates are illustrative only.
+6. **As the operator:** `POST /api/v1/campus-drops` with the pickup point id, `"restaurant_id": "demo-1"`, `"restaurant_name": "Demo Kitchen (fictional)"`, `"target_participants": 5`, `"capacity": 10`, and times a few minutes ahead in Indian time. For example:
+   - `"booking_cutoff": "2026-12-22T15:10:00+05:30"`
+   - `"pickup_start": "2026-12-22T15:30:00+05:30"`
+   - `"pickup_end": "2026-12-22T16:00:00+05:30"`
+7. **Student A** `POST /api/v1/campus-drops/{id}/join` → `participant_count: 1`.
+8. **Student B** joins → `participant_count: 2`. Student B joins **again** → still `2`.
+9. **Student A** `POST /api/v1/campus-drops/{id}/leave` → `participant_count: 1`, `remaining_capacity: 9`.
+10. Wait until the cutoff time has passed. Joining or leaving now gives 409 `BOOKING_CUTOFF_PASSED`.
+11. **As the operator:** `POST /api/v1/campus-drops/{id}/finalize`. Expected: `participant_count: 1`, `target_reached: false`, `status: "locked"`. This shows that missing the target does **not** cancel the drop. Calling finalize again changes nothing.
+
+### 13. Current Limitations
+- **The delivery is simulated.** No Swiggy order, cart, payment, restaurant agreement or delivery partner is involved, and `locked` only means booking closed.
+- **Restaurant details are not verified with Swiggy.** API-created drops are `operator_configured`, and `swiggy_live` is not set by any code path yet.
+- **There is no background scheduler.** A drop stays `open` after its cutoff until an operator finalizes it, but booking is closed by time in the meantime.
+- **The demo pickup points are proposed locations** with approximate, unverified coordinates, not approved delivery points.
+- **Campus membership is not verified.** "Registered on a campus" does not mean "verified student".
+- **Operators are scoped to their own campus.** Admins are treated the same as operators (own campus only).
+- **There are no endpoints to edit drops or switch pickup points off.** That is done in the database, as the inactive-pickup test shows.
+
+### 14. Future Delivery Cost Proposal (not implemented; Task 07)
+- **Idea:** if one consolidated delivery to a pickup point were estimated to cost ₹60, sharing it would give:
+  - 1 student: ₹60 each;
+  - 2 students: ₹30 each;
+  - 3 students: ₹20 each;
+  - 10 students: ₹6 each.
+- **These are illustrative calculations only.** They are not live delivery quotes, not approved Swiggy prices and not guaranteed savings. Real costs could depend on distance, order size, time and operational limits.
+- This is why the target is an **efficiency** goal: bigger groups may lower the estimated share per student, but a small group still goes ahead.
+- No cost sharing, money handling, discounts or "Swiggy savings" were built in this task.
+
+### 15. Pending Work
+- **Task 07:** delivery cost simulation (estimates only).
+- **Not built:** choosing food items inside a drop, shared checkout, automatic finalization (background scheduling), real Swiggy ordering, payments, wallets and rewards, the frontend.
+- **For verified restaurant details,** a read-only Swiggy discovery lookup (with the user's own connection) could set `swiggy_live`.
+- **Running the demo scripts** on the local database is left to the user's explicit decision.
+
+---
+
+## Task 06A - Predefined NSUT Campus Pickup Points
+
+### 1. What Was Done
+- The existing seed script `backend/app/scripts/seed_campus_drops.py` now sets up three predefined pickup points on the existing NSUT campus (`nsut`):
+  - **Main Gate Pickup**
+  - **Hostel Common Pickup**
+  - **Academic Block Common Pickup**
+- All three are **active** when added. Students see them with `GET /api/v1/campus/pickup-points`. Operators can create Campus Drops at any of them with `POST /api/v1/campus-drops`.
+- No new model, table, migration or endpoint was needed. The existing `CampusPickupPoint` model and endpoints are reused.
+- The seed was **run once on the local database** (only the pickup points; no drops). It was then run a second time to prove it is idempotent.
+
+### 2. Files Changed
+- `backend/app/scripts/seed_campus_drops.py`:
+  - `PREDEFINED_POINT_NAMES` holds the three names.
+  - `_ensure_points` adds the missing points and reports which ones were added, already present, or inactive.
+  - Demo drops are now **opt-in** with `--with-demo-drops`. The default run adds pickup points only.
+  - A new `--campus-slug` option defaults to `nsut`.
+- `backend/app/schemas/campus_pickup_point_schema.py`: the `location_note` returned with every pickup point now reads "Proposed prototype pickup location configured in NSUT Bites. It is not a university-approved or Swiggy-approved delivery location."
+- `backend/tests/test_campus_drops.py`:
+  - the old seed test was replaced by 7 new tests;
+  - one assertion was updated for the new note wording.
+
+### 3. Coordinates (honest labelling)
+- The database requires a latitude and a longitude for every pickup point, and no confirmed coordinates were available.
+- Instead of inventing a separate "exact" position for each point, all three share **one rounded campus-area placeholder** (28.609, 77.035; three decimals, roughly 100 m).
+- Each point's description says so: "Proposed prototype pickup location for NSUT Bites. Not approved by NSUT or Swiggy for deliveries. Coordinates are an approximate, unverified campus-area placeholder shared by all predefined points, not this point's exact position."
+- **Do not use these coordinates for navigation.** When confirmed coordinates are available, they can be corrected.
+  - The seed never overwrites an existing row, so a correction is a separate, deliberate update.
+
+### 4. Idempotency and Preserving Existing Data
+- A point is added only if the campus has no point with the same **normalized** name (case and extra spaces ignored).
+- An existing point with that name is reused **exactly as it is**: it is not renamed, re-described, moved or reactivated. If it is inactive, the summary says so ("Inactive and left inactive: ...").
+- Other existing pickup points (for example, ones an operator created) are not touched.
+- Only the chosen campus is changed. An unknown campus slug changes nothing.
+- No drops, participants or students are created by the default run.
+
+### 5. How to Run
+From the `backend` folder:
+- Pickup points only: `uv run python -m app.scripts.seed_campus_drops`
+- Pickup points plus 3 labelled, fictional demo drops: `uv run python -m app.scripts.seed_campus_drops --with-demo-drops`
+
+### 6. Tests
+- `test_seed_adds_predefined_pickup_points`:
+  - the three exact names are added, active and labelled;
+  - a second run adds 0;
+  - no drops are created.
+- `test_seed_preserves_existing_pickup_points`:
+  - an inactive "main  GATE pickup" and an unrelated "Library Pickup" stay exactly as they were;
+  - only the 2 missing points are added.
+- `test_seed_only_touches_the_chosen_campus`: another campus gets nothing, and an unknown slug changes nothing.
+- `test_students_can_list_seeded_points`: a student's `GET /api/v1/campus/pickup-points` returns the 3 points with the prototype notice.
+- `test_operator_can_create_drops_at_seeded_points`: an operator creates an open drop at each of the 3 points.
+- `test_seed_demo_drops_only_when_asked`:
+  - with the option, 3 "(Demo)" drops are added (source `demo`), using the predefined points;
+  - they are added once and have no participants.
+- `test_seed_command_line_defaults_to_points_only`: the default is points only, on `nsut`.
+
+### 7. Verification Results
+- `tests/test_campus_drops.py`: **62 passed**.
+- Full backend suite: **409 passed** (previously 403).
+- Local database, **before** the seed: users 2, campuses 1, pickup points 0, drops 0, participants 0.
+- **First run:** "Pickup points added: 3. Already present (left unchanged): 0. Existing rows unchanged."
+- **After:**
+  - the three points exist on `nsut`, all active, at the labelled placeholder coordinate;
+  - users 2, campuses 1, drops 0 and participants 0 are unchanged.
+- **Second run:** "Pickup points added: 0. Already present (left unchanged): 3."
+- The port-8001 server was restarted with the new code: `/health` is OK, and `GET /api/v1/campus/pickup-points` without a login returns 401.
+- **Not done:** listing the points through the live API *while logged in* on the real database.
+  - That would need a real account's password or a new account, so it is covered by the automated API test instead.
+
+### 8. Problems Faced and Solutions
+- **Problem:** the coordinate columns are required, but no confirmed coordinates were provided, and inventing precise positions would be misleading.
+  - **Solution:** use one rounded campus-area placeholder for all three points, and say clearly in every description that it is approximate, unverified and not the point's real position.
+- **Problem:** the old seed always added 3 demo drops. Running it to configure pickup points would therefore also have put fictional drops into the real local database.
+  - **Solution:** demo drops are now opt-in (`--with-demo-drops`).
+- **Problem:** the old response note said "configured ... by a campus operator", which is not true for seeded points. It also did not mention the university.
+  - **Solution:** the note now says the location is a proposed prototype location, and is not university-approved or Swiggy-approved.
+- **Problem:** the old seed test expected "(Demo)" point names and drops by default.
+  - **Solution:** it was replaced by tests for the new behaviour.
+
+### 9. Limitations and Pending Work
+- **Coordinates are placeholders.** Confirmed coordinates for each pickup point are still needed.
+- **The locations are proposed prototype locations,** not approved by NSUT, and not Swiggy delivery locations.
+- **There is still no endpoint to edit or switch off a pickup point.**
+- **An operator account still does not exist on the local database.** Creating one needs `create_demo_operator` (Task 06, section 12) and the user's approval.
+- **Next:** Task 07 (delivery cost simulation), when requested.
+
+---
+
+## Task 07 - Food Baskets and Shared Delivery Cost Simulation
+
+### 1. Task Given
+- Every student in a Campus Drop can pick their own dishes from the drop's restaurant, in their **own separate basket**.
+- The backend estimates each student's share of one **hypothetical** group delivery cost, split between the students who **confirmed a non-empty basket**.
+- When an operator finalizes the drop, each confirmed basket's simulated bill is **frozen**.
+- **Everything is a simulation:**
+  - no Swiggy order is placed;
+  - no Swiggy cart is touched;
+  - no payment is started.
+
+### 2. Work Completed
+- **Simulated menu per drop:**
+  - Operators add dishes, with prices in **paise** (a known unit).
+  - Students see the available dishes.
+- **Baskets:**
+  - Each joined student can create, replace, confirm or remove only their **own** basket, before the booking cutoff.
+  - The server copies each dish's name and price into the basket. The client only sends dish ids and quantities.
+- **Delivery estimate:**
+  - Before finalization: a **provisional** share, which can still change.
+  - After finalization: a **frozen** share and total.
+- **Finalization** (extended): when a drop is locked, every eligible basket gets its frozen simulated bill in the **same transaction** as the status change.
+- **Leaving** (extended): a confirmed basket goes back to draft, so the student is no longer counted.
+- **Drops now carry `estimated_delivery_fee_paise`** (default 6000 = ₹60, a hypothetical cost) and `finalized_basket_count`.
+- **Demo seed:** `--with-demo-drops` now also adds a fictional demo menu. The default run still adds pickup points only.
+- **New files:**
+  - Models: `app/models/campus_drop_menu_item.py`, `campus_drop_basket.py`, `campus_drop_basket_item.py`.
+  - Repositories: `app/repositories/campus_drop_menu_repository.py`, `campus_drop_basket_repository.py`.
+  - Services:
+    - `app/services/delivery_cost.py`: the pure split calculation;
+    - `campus_drop_billing.py`: the freeze and leave steps, shared by both services;
+    - `campus_drop_basket_service.py`.
+  - Schemas, controller and tests: `app/schemas/campus_drop_basket_schema.py`, `app/controllers/campus_drop_basket_controller.py`, `tests/test_campus_drop_baskets.py`.
+  - Migration: `migrations/versions/41b84a20d888_add_campus_drop_baskets.py`.
+- **Changed files:**
+  - Model, service and schema:
+    - `app/models/campus_drop.py`: 2 new columns and 2 new checks;
+    - `app/services/campus_drop_service.py`: fee on create, leave, finalize, new response fields;
+    - `app/schemas/campus_drop_schema.py`: fee input and output, `finalized_basket_count`, a fee note.
+  - Repository, routes and wiring: `app/repositories/campus_drop_repository.py` (a plain `get_for_campus` read), `app/routes/campus_drop_routes.py` (6 new endpoints), `app/dependencies/campus_drop.py`, `app/controllers/campus_drop_controller.py` (new error codes), `app/exceptions/campus_drop_exceptions.py`.
+  - Config and seed: `app/core/config.py` (`CAMPUS_DROP_DEFAULT_DELIVERY_FEE_PAISE`), `app/scripts/seed_campus_drops.py`.
+  - Tests: `tests/test_campus_drops.py` (seed test), `tests/test_campus_drop_concurrency.py` (2 race tests), `tests/test_campus_finds.py` (table list).
+
+### 3. Database Changes
+Migration `41b84a20d888` (revises `125c8d14f9ad`) is **non-destructive**: it only adds tables, columns and checks.
+- **`campus_drop_menu_items`:** one dish on one drop's simulated menu.
+  - **Columns:** `price_paise` (0 to ₹10,000), `is_veg` (nullable), `is_available`, `provider_item_id` (nullable, an unverified reference only).
+  - **`data_source`** is checked to be `demo` or `operator_simulated`, and is always set by the server.
+  - **No mixing:** every dish belongs to one drop, and a drop has one restaurant, so a drop's menu cannot mix restaurants.
+- **`campus_drop_baskets`:** one student's basket, with a **unique `participant_id`**. A participant row is one student in one drop, so there is one basket per student per drop.
+  - Status is `draft`, `confirmed` or `finalized`.
+  - Checks:
+    - a draft basket has no `confirmed_at`;
+    - a finalized basket, and only a finalized one, has a share, a total and `finalized_at`;
+    - the total always equals food + share;
+    - amounts are never negative.
+- **`campus_drop_basket_items`:** one line, with a **name and unit price snapshot**.
+  - Unique per (basket, dish).
+  - Quantity is 1–10.
+  - Checked: `line_total_paise = quantity × unit_price_paise`.
+  - A dish that is in a basket cannot be deleted on its own.
+- **`campus_drops` new columns:**
+  - `estimated_delivery_fee_paise` (NOT NULL, default 6000, range 0–100,000);
+  - `finalized_basket_count` (nullable, ≥ 0).
+  - Autogenerate does not detect CHECK constraints on existing tables, so I added those two checks to the migration by hand.
+- **Before and after:** users 2, campuses 1, pickup points 3, drops 0 and participants 0 were unchanged.
+
+### 4. API Endpoints
+All need the NSUT Bites login and work only on the user's own campus. Another campus's drop looks "not found" (404).
+
+| Method | Path | Who | What it does |
+|---|---|---|---|
+| GET | `/api/v1/campus-drops/{id}/menu` | anyone on the campus | Simulated menu: students see available dishes; operators also see unavailable ones. |
+| POST | `/api/v1/campus-drops/{id}/menu` | operator/admin | Add a dish (201), only while the drop is open and before the cutoff. |
+| GET | `/api/v1/campus-drops/{id}/basket` | the student | **Your** basket, with `estimate_status` `provisional`, `finalized` or `none`. |
+| PUT | `/api/v1/campus-drops/{id}/basket` | joined student | Create or replace your basket: `{"items": [{"menu_item_id": "...", "quantity": 2}]}`. |
+| POST | `/api/v1/campus-drops/{id}/basket/confirm` | joined student | `{"confirm_simulation": true}`: agree to take part in the simulation. |
+| DELETE | `/api/v1/campus-drops/{id}/basket` | the student | Remove your basket before the cutoff (safe to repeat). |
+
+- **Extended:**
+  - `POST /api/v1/campus-drops` accepts an optional `estimated_delivery_fee_paise`.
+  - Every drop response now includes `estimated_delivery_fee_paise`, `finalized_basket_count` and a `delivery_fee_note`.
+  - `POST /{id}/finalize` now freezes the bills.
+- **Basket response fields:**
+  - `items`, `food_subtotal_paise`, `estimated_delivery_share_paise`, `estimated_total_paise`, `estimate_status`;
+  - `confirmed_participant_count`, `group_delivery_fee_paise`, `is_joined`, `included_in_delivery_split`, `can_edit`, `status`, `message`;
+  - `is_simulated: true`, plus a simulation notice and a charges note.
+- **Error codes:**
+
+| Code | HTTP status | Meaning |
+|---|---|---|
+| `NOT_JOINED` | 409 | the student hasn't joined (or has left) |
+| `MENU_ITEM_NOT_IN_THIS_DROP` | 422 | a dish belongs to another drop or doesn't exist |
+| `MENU_ITEM_UNAVAILABLE` | 409 | the dish is marked unavailable |
+| `BASKET_EMPTY` | 409 | only a non-empty basket can be confirmed |
+| `BOOKING_CUTOFF_PASSED` / `DROP_<STATUS>` | 409 | baskets can't change after the cutoff |
+| `MENU_CLOSED` | 409 | dishes can't be added after the cutoff |
+| `OPERATOR_REQUIRED` | 403 | only operators and admins can add dishes |
+
+- **Unknown fields are refused (422).** A request that includes a price, total, status or data source is rejected.
+- **Real Swiggy menus versus simulated billing:**
+  - Real restaurant menus can still be inspected, read-only, with the existing `GET /api/v1/restaurants/{restaurant_id}/menu` (it needs the user's own Swiggy connection).
+  - Those live prices are **not** copied into baskets: the Swiggy menu `price` has no documented unit (rupees or paise), so it is never converted or billed.
+  - The simulated menu is entered locally, in paise, and every dish says `is_verified_swiggy_price: false`.
+
+### 5. Delivery Cost Calculation
+- All amounts are **integer paise**.
+- **F** = the drop's hypothetical delivery fee. **N** = the number of **eligible** baskets.
+  - A basket is eligible when it is confirmed, has at least one line, and its owner is still joined.
+- **Each share** is `F // N`. The leftover `F % N` paise go **one each to the earliest-confirmed baskets** (ties broken by basket id).
+- **The shares always add up to exactly F**, and never differ by more than 1 paisa.
+- **Examples** (F = 6000):
+  - 1 student: 6000;
+  - 2 students: 3000 + 3000;
+  - 3 students: 2000 each;
+  - **7 students: 858 + 6 × 857 = 6000.**
+- **Individual estimate** = food subtotal (from the price snapshots) + delivery share.
+- **Before finalization:**
+  - a confirmed basket shows a **provisional** share (what it would get if the drop were finalized now);
+  - a draft, empty or "left" basket shows **no** share;
+  - if nobody has confirmed, there is no estimate at all.
+- **At finalization:** the same calculation is frozen into each eligible basket. Drafts get nothing. Zero eligible baskets is reported as "0 finalized baskets".
+- **Exclusions:** taxes, packaging charges, platform fees and discounts are **not included**.
+- **What it is not:** not a checkout price, not an actual Swiggy delivery charge and not a guaranteed saving.
+- **Where the code lives:** the rule is in `app/services/delivery_cost.py` (pure functions, tested over 64 fee and count combinations).
+
+### 6. Problems Faced
+1. A quick route listing printed nothing. This FastAPI version wraps included routers, so `app.routes` does not show their paths.
+2. Alembic autogenerate does not detect new CHECK constraints on an **existing** table (`campus_drops`).
+3. After the migration, the existing privacy test that lists every table failed: 408 passed, 1 failed.
+4. Inside a test, every row created in the same transaction gets the same `created_at`, so the menu order depended on random UUIDs.
+5. The basket service needed the same "now" as the Campus Drop service, so tests could move one clock for both. A second clock would have made cutoff checks disagree.
+6. A first version of the seed change only treated drops with source "demo" as already existing. The seed could then have tried to add a demo drop in a slot an operator already used, which the database's unique slot index would reject.
+7. A race between "edit basket" and "finalize" can't happen with one shared test clock (one side is before the cutoff, the other after).
+8. I ran the concurrency test file once without first explaining that pytest command on its own.
+
+### 7. Solutions
+1. Listed the routes from the OpenAPI schema instead.
+2. Added `ck_campus_drops_delivery_fee_range` and `ck_campus_drops_finalized_basket_count` to the migration by hand. Afterwards, checked in PostgreSQL that both exist.
+3. Added the 3 new tables to that test's expected list. None of the names contain "order", "payment", "wallet" or "cart".
+4. The menu now sorts by `created_at`, then name, then id.
+5. The basket service reads the time through `campus_drop_service._utc_now()`, so there is a single clock.
+6. Restored the original slot check. Only the decision about which drops get a **demo menu** looks at the source.
+7. The race tests give **each thread its own clock**: the student 1 second before the cutoff, the operator 1 second after. A deliberate pause *inside* the lock makes the order certain.
+8. Noted here. Every other command was explained before it ran.
+
+### 8. Testing Results
+- **`tests/test_campus_drop_baskets.py`: 111 passed** (33 test functions; several run with many inputs). They cover the task's scenarios 1–27 and 29:
+  - operator and student menu rules;
+  - cross-campus 404s;
+  - basket create, replace and remove;
+  - nonparticipants and leavers refused;
+  - foreign and unknown dishes, invalid quantities, duplicates, too many lines, unavailable dishes;
+  - forged prices, totals and statuses (422);
+  - the subtotal;
+  - privacy between students;
+  - confirmation: non-empty only, exactly `true`, idempotent;
+  - an edit returns a basket to draft, while an identical save changes nothing;
+  - everything blocked after the cutoff;
+  - leavers and drafts excluded;
+  - 1 basket and below-target groups proceed;
+  - splits for 2, 3 and 7 students, plus the pure split checks;
+  - zero eligible baskets, and `closed_empty` with count 0;
+  - the fee field rules;
+  - frozen prices after a later menu change;
+  - idempotent re-finalization;
+  - a cancelled drop shows no bill;
+  - **no Swiggy call** (the client is patched to fail), with the tool allow-list unchanged.
+- **Scenario 28** is in `tests/test_campus_drop_concurrency.py`. It uses **real independent connections** to an **isolated temporary database**, which is deleted afterwards:
+  - **Edit first:** finalization really **waited** (≥ 0.3 s), then billed only the other student (6000). The edited basket stayed a draft.
+  - **Finalize first:** the edit really **waited**, then was refused with `DROP_LOCKED`. Both frozen bills (3000 + 3000 = 6000) were unchanged.
+  - **Negative control:** with the drop row lock removed (in a throwaway file, deleted afterwards), **both race tests failed**.
+    - In the first race, only a database check stopped a half-applied basket.
+    - In the second, the late edit succeeded after the bills were frozen.
+- **Seed:** `--with-demo-drops` adds 3 demo drops and 12 demo dishes (4 per drop, source `demo`, "fictional price"), with no baskets. A second run adds 0.
+- **Full suite: 522 passed** (previously 409).
+- **Alembic:**
+  - `alembic upgrade head` → `41b84a20d888 (head)`;
+  - `alembic check` → "No new upgrade operations detected.";
+  - existing rows were unchanged.
+- **Port-8001 server:** restarted with the new code. `/health` OK. All 6 new endpoints return 401 without a login.
+- **Not tested:**
+  - the new endpoints through the running server **while logged in**, because the local database has no operator and no drops;
+  - truly simultaneous **HTTP** requests. The race was tested at the service level, with real separate database connections.
+
+### 9. Swagger Testing Instructions
+Use fictional local accounts and data only. Nothing here orders, pays or touches a Swiggy cart.
+
+1. **Create an operator** (only with your approval), from `backend`:
+   `uv run python -m app.scripts.create_demo_operator --email demo-operator@example.com --i-approve`
+2. **Register three students** (A, B and C) on campus `nsut`, then open http://localhost:8001/docs. Log in and use **Authorize** with the right token at each step.
+3. **As the operator:**
+   - `GET /api/v1/campus/pickup-points` and copy the "Main Gate Pickup" id.
+   - `POST /api/v1/campus-drops` with that id, `"restaurant_id": "demo-1"`, `"restaurant_name": "Demo Kitchen (fictional)"`, `"target_participants": 5`, `"capacity": 10`, `"estimated_delivery_fee_paise": 6000`, and Indian times a few minutes ahead. For example:
+     - `"booking_cutoff": "...T15:10:00+05:30"`
+     - `"pickup_start": "...T15:30:00+05:30"`
+     - `"pickup_end": "...T16:00:00+05:30"`
+4. **As the operator,** add dishes with `POST /api/v1/campus-drops/{id}/menu`:
+   - `{"name": "Paneer Roll", "price_paise": 8900}`
+   - `{"name": "Veg Biryani", "price_paise": 12900}`
+5. **As each student,** in order:
+   - `POST /{id}/join`;
+   - `PUT /{id}/basket` with `{"items": [{"menu_item_id": "<Paneer Roll id>", "quantity": 1}]}`;
+   - `POST /{id}/basket/confirm` with `{"confirm_simulation": true}`.
+6. **`GET /{id}/basket` as A:**
+   - after A confirms: `provisional`, share 6000;
+   - after B confirms: 3000;
+   - after C confirms: 2000.
+7. **Try a forged price:** add `"unit_price_paise": 1` to a basket line. You get **422**.
+8. **Try an edit** as B: `PUT` 2 Paneer Rolls. B's basket becomes `draft`, and A's provisional share goes back to 3000 until B confirms again.
+9. **After the cutoff,** as the operator: `POST /{id}/finalize`.
+   - The drop is `locked`, with `finalized_basket_count` = the number of confirmed baskets.
+   - Each confirmed student's `GET /{id}/basket` now shows `estimate_status: "finalized"` and the frozen share and total.
+   - Finalizing again changes nothing.
+10. **Optional demo data:** `uv run python -m app.scripts.seed_campus_drops --with-demo-drops` adds 3 demo drops, each with the 4 fictional dishes.
+
+### 10. Current Limitations
+- **Simulation only:**
+  - no Swiggy order, cart, checkout or payment;
+  - no restaurant agreement;
+  - no delivery partner.
+- **Menu prices are typed in by an operator** (or are fictional demo prices). They are **not** verified Swiggy prices. `provider_item_id` is an unverified reference.
+- **Live Swiggy menu prices are not imported,** because their unit is undocumented.
+- **The delivery fee is hypothetical** (default ₹60). It is not a Swiggy quote. Taxes, packaging, platform fees and discounts are not included.
+- **The split is equal.** Leftover paise go to the earliest confirmations, which is deterministic but a design choice.
+- **Menus are add-only:** no endpoint to edit a dish, change its price or availability, or remove it.
+  - If a dish is made unavailable in the database later, baskets that already contain it keep their snapshot.
+- **A drop cancelled after locking keeps its frozen basket rows** in the database, but shows students no bill.
+- **No automatic finalization:** an operator must finalize.
+- **The local database still has no operator and no drops,** so the new endpoints were tested through automated tests, not live while logged in.
+
+### 11. Pending Work
+- Operator endpoints to edit dishes, switch dishes on and off, and edit drops.
+- Optional: a reviewed way to use **live** Swiggy menu data for display, once its price unit is confirmed and data-retention rules are clear. Billing would stay local.
+- Optional: other fair-split rules (for example, by order value), if wanted.
+- Frontend, notifications and automatic finalization.
+- **Not planned in this prototype:** real Swiggy ordering, payments, wallets and rewards.

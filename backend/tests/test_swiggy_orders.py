@@ -348,10 +348,10 @@ class StubLiveAdapter:
     async def get_order_history(self, limit: int):
         return []
 
-    # Returns a minimal order with the prepared status.
+    # Returns a minimal order with the prepared status; like Swiggy, the answer names the order it describes.
     async def get_order_details(self, order_id: str) -> ProviderOrderDetails:
-        return ProviderOrderDetails(order_id=order_id, restaurant_id="r1", restaurant_name="R",
-                                    order_status=self.status, post_status=None)
+        return ProviderOrderDetails(order_id=order_id, provider_order_id=order_id, restaurant_id="r1",
+                                    restaurant_name="R", order_status=self.status, post_status=None)
 
 
 # verify_purchase gives a verified snapshot only for a live delivered order owned by the asker.
