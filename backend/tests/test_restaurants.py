@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from conftest import register_verified
 from app.core.config import settings
 from app.dependencies.restaurant import get_restaurant_service
 from app.exceptions.swiggy_exceptions import (
@@ -37,10 +38,7 @@ SAVED_ADDRESSES = {
 @pytest.fixture()
 def auth_headers(client: TestClient, campus: Campus) -> dict[str, str]:
     email = f"{uuid.uuid4().hex[:8]}@example.com"
-    client.post(
-        "/api/v1/auth/register",
-        json={"full_name": "T", "email": email, "password": PASSWORD, "campus_slug": campus.slug},
-    )
+    register_verified(client, campus, email=email, password=PASSWORD)  # start -> emailed code -> verify
     token = client.post("/api/v1/auth/login", json={"email": email, "password": PASSWORD}).json()["access_token"]
     return {"Authorization": f"Bearer {token}"}
 

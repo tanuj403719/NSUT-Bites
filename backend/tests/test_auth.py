@@ -1,3 +1,4 @@
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -10,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.security import create_access_token
 from app.models import Campus, User
+from conftest import register_verified
 
 PASSWORD = "correct-horse-battery-staple"
 
@@ -26,11 +28,11 @@ def register_body(campus: Campus, **overrides) -> dict:
     return body
 
 
-# Registers a student and returns the response body.
+# Registers a verified student through start -> emailed code -> verify, and returns the user's public data.
 def register_ok(client: TestClient, campus: Campus, **overrides) -> dict:
-    response = client.post("/api/v1/auth/register", json=register_body(campus, **overrides))
-    assert response.status_code == 201, response.text
-    return response.json()
+    body = register_body(campus, **overrides)
+    return register_verified(client, campus, email=body["email"], password=body["password"],
+                             full_name=body["full_name"])["user"]
 
 
 # Logs in and returns the access token string.
@@ -48,11 +50,11 @@ def bearer(token: str) -> dict:
 # ---------- Registration ----------
 
 
-# A student can register; they get role student and unverified flags.
+# A verified sign-up gives role student, a VERIFIED email and an UNVERIFIED campus.
 def test_register_success(client: TestClient, campus: Campus) -> None:
     data = register_ok(client, campus)
     assert data["role"] == "student"
-    assert data["is_email_verified"] is False
+    assert data["is_email_verified"] is True
     assert data["is_campus_verified"] is False
     assert data["is_active"] is True
     assert data["campus_id"] == str(campus.id)
@@ -69,26 +71,32 @@ def test_password_hashed_and_hidden(
     assert PASSWORD not in stored.password_hash
 
 
-# Registering the same email twice gives 409.
-def test_duplicate_email_409(client: TestClient, campus: Campus) -> None:
-    body = register_body(campus, email="dup@example.com")
-    assert client.post("/api/v1/auth/register", json=body).status_code == 201
-    assert client.post("/api/v1/auth/register", json=body).status_code == 409
+# The old one-step endpoint is retired: it answers 410 and never creates a user.
+def test_old_register_endpoint_cannot_bypass_verification(client: TestClient, campus: Campus, db_session: Session) -> None:
+    body = register_body(campus, email="bypass@example.com")
+    response = client.post("/api/v1/auth/register", json=body)
+    assert response.status_code == 410
+    assert response.json()["detail"]["code"] == "EMAIL_VERIFICATION_REQUIRED"
+    assert db_session.scalar(select(User).where(User.email == "bypass@example.com")) is None
+    assert client.post("/api/v1/auth/login", json={"email": body["email"], "password": PASSWORD}).status_code == 401
 
 
-# The same email in different letter case is also a duplicate.
-def test_duplicate_email_case_insensitive(client: TestClient, campus: Campus) -> None:
-    register_ok(client, campus, email="Mixed@Example.com")
-    response = client.post(
-        "/api/v1/auth/register", json=register_body(campus, email="mixed@example.com")
-    )
-    assert response.status_code == 409
+# Starting again with a registered email (any letter case) looks the same as a new email (no enumeration),
+# but that inbox gets an "already has an account" note instead of a code, so no second account can appear.
+def test_duplicate_email_gets_note_not_code(client: TestClient, campus: Campus, fake_email) -> None:
+    register_ok(client, campus, email="mixed@example.com")
+    again = client.post("/api/v1/auth/register/start", json=register_body(campus, email="Mixed@Example.com"))
+    assert again.status_code == 202
+    assert set(again.json()) == {"challenge_id", "email", "expires_in", "resend_available_in", "resends_left"}
+    note = fake_email.sent[-1]
+    assert note.to == "mixed@example.com" and "already exists" in note.text
+    assert not re.search(r"\b\d{6}\b", note.text)
 
 
 # An unknown campus slug gives 404.
 def test_unknown_campus_404(client: TestClient, campus: Campus) -> None:
     response = client.post(
-        "/api/v1/auth/register", json=register_body(campus, campus_slug="no-such-campus")
+        "/api/v1/auth/register/start", json=register_body(campus, campus_slug="no-such-campus")
     )
     assert response.status_code == 404
 
@@ -97,7 +105,7 @@ def test_unknown_campus_404(client: TestClient, campus: Campus) -> None:
 def test_inactive_campus_400(client: TestClient, campus: Campus, db_session: Session) -> None:
     campus.is_active = False
     db_session.flush()
-    response = client.post("/api/v1/auth/register", json=register_body(campus))
+    response = client.post("/api/v1/auth/register/start", json=register_body(campus))
     assert response.status_code == 400
 
 
@@ -113,16 +121,16 @@ def test_inactive_campus_400(client: TestClient, campus: Campus, db_session: Ses
     ],
 )
 def test_invalid_fields_422(client: TestClient, campus: Campus, overrides: dict) -> None:
-    response = client.post("/api/v1/auth/register", json=register_body(campus, **overrides))
+    response = client.post("/api/v1/auth/register/start", json=register_body(campus, **overrides))
     assert response.status_code == 422
 
 
-# Extra fields like role or verification flags are refused, so nobody can self-promote.
+# Extra fields like role or verification flags are refused, so nobody can self-promote or self-verify.
 @pytest.mark.parametrize(
     "extra", [{"role": "admin"}, {"is_email_verified": True}, {"is_campus_verified": True}]
 )
 def test_cannot_set_privileged_fields(client: TestClient, campus: Campus, extra: dict) -> None:
-    response = client.post("/api/v1/auth/register", json=register_body(campus, **extra))
+    response = client.post("/api/v1/auth/register/start", json=register_body(campus, **extra))
     assert response.status_code == 422
 
 
@@ -134,6 +142,26 @@ def test_password_not_trimmed(client: TestClient, campus: Campus) -> None:
         "/api/v1/auth/login", json={"email": data["email"], "password": PASSWORD}
     ).status_code == 401
     assert login_token(client, data["email"], spaced)
+
+
+# Legacy accounts (created before email verification) are not marked verified. They can still log in by
+# default; with REQUIRE_VERIFIED_EMAIL_FOR_LOGIN they get 403 EMAIL_NOT_VERIFIED (only after a correct password).
+def test_legacy_unverified_account_login(client: TestClient, campus: Campus, db_session: Session,
+                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.core.security import hash_password
+
+    legacy = User(campus_id=campus.id, full_name="Legacy", email="legacy@example.com",
+                  password_hash=hash_password(PASSWORD), role="student", is_email_verified=False)
+    db_session.add(legacy)
+    db_session.flush()
+    assert login_token(client, "legacy@example.com")
+    monkeypatch.setattr(settings, "REQUIRE_VERIFIED_EMAIL_FOR_LOGIN", True)
+    refused = client.post("/api/v1/auth/login", json={"email": "legacy@example.com", "password": PASSWORD})
+    assert refused.status_code == 403 and refused.json()["detail"]["code"] == "EMAIL_NOT_VERIFIED"
+    wrong = client.post("/api/v1/auth/login", json={"email": "legacy@example.com", "password": "wrong-password-123"})
+    assert wrong.status_code == 401  # a wrong password never learns the verification state
+    db_session.refresh(legacy)
+    assert legacy.is_email_verified is False
 
 
 # ---------- Login ----------

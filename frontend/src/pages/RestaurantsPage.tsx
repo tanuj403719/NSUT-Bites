@@ -66,7 +66,7 @@ export function RestaurantsPage() {
 
   return (
     <>
-      <PageHeader title="Restaurants & dishes" description="Live Swiggy listings near campus. Read-only: NSUT Bites never orders or pays for anything." backTo="/" backLabel="Home" />
+      <PageHeader title="Restaurants & dishes" description="Swiggy listings near campus. The tag on the results says whether they are live or mock. NSUT Bites never orders or pays." backTo="/" backLabel="Home" />
       <form onSubmit={submit} role="search" className="mb-4 flex flex-col gap-3 sm:flex-row">
         <label className="relative flex-1">
           <span className="sr-only">Search Swiggy</span>

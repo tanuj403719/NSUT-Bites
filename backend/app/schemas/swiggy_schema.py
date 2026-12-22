@@ -17,6 +17,9 @@ class SwiggyStatusResponse(BaseModel):
     status: ConnectionStatusName
     connected: bool
     message: str
+    # Seconds left in NSUT Bites' own pause after Swiggy rate-limited us (None = no pause). While it runs,
+    # food requests and reconnects are refused locally. It is our wait, not a guaranteed Swiggy reset time.
+    cooldown_seconds: int | None = None
 
 
 # Answer to "disconnect my Swiggy account".

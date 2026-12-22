@@ -24,6 +24,7 @@ from app.exceptions.swiggy_exceptions import (
     SwiggyConnectionRequiredError,
     SwiggyError,
     SwiggyInvalidResponseError,
+    SwiggyRateLimitError,
     SwiggyTimeoutError,
     SwiggyToolError,
     SwiggyToolNotAllowedError,
@@ -138,12 +139,53 @@ async def revoke_at_swiggy(access_token: str) -> bool:
         return False
 
 
+# Turns Swiggy's optional Retry-After into the wait NSUT Bites will actually use: the default when Swiggy
+# gave none, always kept between the configured minimum and maximum (a bounded cooldown).
+def bounded_cooldown_seconds(retry_after_seconds: float | None) -> float:
+    wanted = settings.SWIGGY_RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS if retry_after_seconds is None else retry_after_seconds
+    low = settings.SWIGGY_RATE_LIMIT_MIN_COOLDOWN_SECONDS
+    high = max(low, settings.SWIGGY_RATE_LIMIT_MAX_COOLDOWN_SECONDS)
+    return float(min(max(wanted, low), high))
+
+
 # Owns all students' Swiggy connections (see the warning at the top of this file).
 class SwiggyConnectionManager:
-    # Starts with no connections and no pending login.
+    # Starts with no connections, no pending login and no rate-limit cooldowns.
     def __init__(self) -> None:
         self._connections: dict[uuid.UUID, UserConnection] = {}
         self._pending_user: uuid.UUID | None = None
+        # Rate-limit cooldowns (monotonic deadlines). Kept per user id, not per connection, so that
+        # disconnecting and reconnecting cannot skip a cooldown. The aggregate one covers every student,
+        # because Swiggy has per-user AND aggregate caps and a 429 does not say which one was hit.
+        self._user_cooldown_until: dict[uuid.UUID, float] = {}
+        self._aggregate_cooldown_until: float = 0.0
+
+    # Seconds this student must still wait before NSUT Bites may call Swiggy again (0 = no cooldown).
+    def cooldown_remaining(self, user_id: uuid.UUID) -> float:
+        now = time.monotonic()
+        deadline = max(self._user_cooldown_until.get(user_id, 0.0), self._aggregate_cooldown_until)
+        if deadline <= now:
+            self._user_cooldown_until.pop(user_id, None)
+            return 0.0
+        return deadline - now
+
+    # Refuses at once (without contacting Swiggy) while a rate-limit cooldown is running.
+    def _raise_if_cooling_down(self, user_id: uuid.UUID) -> None:
+        remaining = self.cooldown_remaining(user_id)
+        if remaining > 0:
+            raise SwiggyRateLimitError("Swiggy rate-limit cooldown is still running", retry_after_seconds=remaining)
+
+    # Starts (or extends, never shortens) the cooldown after Swiggy rate-limited a request of this student.
+    # Conservative on purpose: the same wait is applied to this student AND to all students.
+    # The error is updated to carry the wait actually applied, so the API reports exactly that.
+    def note_rate_limit(self, user_id: uuid.UUID, error: SwiggyRateLimitError) -> float:
+        wait = bounded_cooldown_seconds(error.retry_after_seconds)
+        deadline = time.monotonic() + wait
+        self._user_cooldown_until[user_id] = max(self._user_cooldown_until.get(user_id, 0.0), deadline)
+        self._aggregate_cooldown_until = max(self._aggregate_cooldown_until, deadline)
+        error.retry_after_seconds = self.cooldown_remaining(user_id)
+        timing.note("rate_limit_cooldown_started")
+        return wait
 
     # Creates an MCP client that uses a student's own OAuth provider (the one place clients are built).
     def build_client(self, provider: SwiggyOAuthProvider, timeout_seconds: float) -> SwiggyMcpClient:
@@ -178,11 +220,18 @@ class SwiggyConnectionManager:
     # Calls one tool through the student's shared session. A reused session that turns out to be stale
     # (closed or protocol error) is replaced and the read-only call is tried ONCE more on a fresh session.
     # Swiggy's own refusals and unreadable answers are passed on (the session itself is still fine).
+    # A rate limit is never retried and never causes a new session to be opened.
     async def call_shared(self, connection: UserConnection, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         for attempt in (1, 2):
             session, reused = await self._shared_session(connection)
             try:
                 return await session.call_tool(tool_name, arguments)
+            except SwiggyRateLimitError:
+                # Never retried and never reopened here. A session that still works is kept for after the
+                # cooldown; a broken one is only forgotten (its owner task is already closing it).
+                if not session.is_usable:
+                    await self._close_session(connection)
+                raise
             except (SwiggyToolError, SwiggyInvalidResponseError, SwiggyToolNotAllowedError):
                 raise
             except asyncio.CancelledError:
@@ -191,7 +240,7 @@ class SwiggyConnectionManager:
                 await self._close_session(connection)  # waits until the owner task has finished closing
                 real_cause = session.failure
                 if isinstance(real_cause, SwiggyError) and not isinstance(real_cause, SwiggyUnavailableError):
-                    raise real_cause from None  # e.g. the login expired: report that, do not retry
+                    raise real_cause from None  # e.g. the login expired or a 429: report that, do not retry
                 if reused and attempt == 1:
                     timing.note("stale_session_retried")
                     continue
@@ -210,16 +259,22 @@ class SwiggyConnectionManager:
     # Gives one food request the student's MCP access while holding their lock. With
     # SWIGGY_REUSE_MCP_SESSIONS the shared session is used; otherwise a new client is opened and
     # closed for this request only (the original behaviour).
+    # A rate limit anywhere inside starts the cooldown, so the following requests are refused locally.
     @asynccontextmanager
     async def use_client(self, user_id: uuid.UUID) -> AsyncIterator[ConnectionClient]:
-        async with self.use_provider(user_id) as provider:
-            connection = self._connections[user_id]
-            if settings.SWIGGY_REUSE_MCP_SESSIONS:
-                yield ConnectionClient(connection, manager=self)
-                return
-            client = self.build_client(provider, settings.SWIGGY_MCP_TIMEOUT_SECONDS)
-            async with client:
-                yield ConnectionClient(connection, one_request_client=client)
+        try:
+            async with self.use_provider(user_id) as provider:
+                connection = self._connections[user_id]
+                if settings.SWIGGY_REUSE_MCP_SESSIONS:
+                    yield ConnectionClient(connection, manager=self)
+                    return
+                client = self.build_client(provider, settings.SWIGGY_MCP_TIMEOUT_SECONDS)
+                async with client:
+                    yield ConnectionClient(connection, one_request_client=client)
+        except SwiggyRateLimitError as error:
+            if self.cooldown_remaining(user_id) <= 0:  # a fresh 429 from Swiggy (not our own refusal)
+                self.note_rate_limit(user_id, error)
+            raise
 
     # Moves a connected student to "expired" when their local session lifetime is over.
     def _refresh_expiry(self, connection: UserConnection | None) -> None:
@@ -273,6 +328,13 @@ class SwiggyConnectionManager:
         except asyncio.CancelledError:
             connection.status = ConnectionStatus.DISCONNECTED
             raise
+        except SwiggyRateLimitError as error:  # Swiggy rate-limited the login itself: pause before any new attempt
+            self.note_rate_limit(connection.user_id, error)
+            connection.status = ConnectionStatus.FAILED
+            connection.error = "Swiggy is limiting requests right now. Wait for the cooldown, then connect again."
+            connection.session.storage.clear()
+            if not connection.url_ready.done():
+                connection.url_ready.set_exception(error)
         except Exception as error:  # SwiggyError or anything unexpected: never leak details
             connection.status = ConnectionStatus.FAILED
             connection.error = str(error)[:300] if isinstance(error, SwiggyError) else "Unexpected error during Swiggy login"
@@ -290,6 +352,7 @@ class SwiggyConnectionManager:
         self._refresh_expiry(existing)
         if existing is not None and existing.status in (ConnectionStatus.CONNECTED, ConnectionStatus.PENDING):
             return existing
+        self._raise_if_cooling_down(user_id)  # no new Swiggy login while Swiggy is rate-limiting us
         if self._pending_user is not None:
             raise SwiggyConnectionBusyError("Another Swiggy authorization is in progress")
 
@@ -323,20 +386,22 @@ class SwiggyConnectionManager:
     def seconds_left(self, connection: UserConnection) -> int:
         return max(0, int(DEFAULT_ATTEMPT_TTL_SECONDS - (time.monotonic() - connection.started_at)))
 
-    # Gives exclusive use of one student's OAuth provider; raises if they are not connected.
-    # The time spent waiting for the student's lock is recorded as "lock_wait".
+    # Gives exclusive use of one student's OAuth provider; raises if they are not connected or a
+    # rate-limit cooldown is running. The time spent waiting for the student's lock is recorded as "lock_wait".
     @asynccontextmanager
     async def use_provider(self, user_id: uuid.UUID) -> AsyncIterator[SwiggyOAuthProvider]:
         connection = self._connections.get(user_id)
         self._refresh_expiry(connection)
         if connection is None or connection.status != ConnectionStatus.CONNECTED:
             raise SwiggyConnectionRequiredError("Swiggy account is not connected")
+        self._raise_if_cooling_down(user_id)  # refused locally: Swiggy is not contacted during a cooldown
         waiting_since = time.perf_counter()
         async with connection.lock:
             timing.record("lock_wait", waiting_since)
             self._refresh_expiry(connection)
             if connection.status != ConnectionStatus.CONNECTED:
                 raise SwiggyConnectionRequiredError("Swiggy connection expired")
+            self._raise_if_cooling_down(user_id)  # a request we waited behind may have been rate-limited
             yield connection.provider
 
     # Cancels a pending login, closes the shared MCP session, stops the listener and wipes this
@@ -374,6 +439,8 @@ class SwiggyConnectionManager:
             await self._discard(connection)
         self._connections.clear()
         self._pending_user = None
+        self._user_cooldown_until.clear()
+        self._aggregate_cooldown_until = 0.0
         order_reference_store.clear_all()
 
 

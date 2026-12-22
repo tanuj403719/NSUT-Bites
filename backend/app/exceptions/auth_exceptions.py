@@ -24,3 +24,9 @@ class InvalidCredentialsError(Exception):
 # Raised when a token is missing details, expired, tampered with, or the user is unusable.
 class InvalidTokenError(Exception):
     pass
+
+
+# Raised at login when REQUIRE_VERIFIED_EMAIL_FOR_LOGIN is on and the (legacy) account's email is not verified.
+# Only raised after the password was checked, so it reveals nothing to someone without the password.
+class EmailNotVerifiedError(Exception):
+    pass

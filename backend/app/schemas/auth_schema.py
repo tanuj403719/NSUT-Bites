@@ -1,5 +1,7 @@
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
+from app.schemas.user_schema import UserResponse
+
 
 # Turns an email into one standard form (trimmed, lowercase) for lookups and duplicate checks.
 def normalize_email(email: str) -> str:
@@ -61,3 +63,37 @@ class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     expires_in: int  # seconds until the token expires
+
+
+# ---------- Email-verified registration (Task 09B) ----------
+
+# Step 1 uses RegisterRequest (name, email, password, campus). No user is created by it.
+
+
+# Answer to step 1 and to a resend: an opaque challenge id and timing facts. Never contains the code.
+class RegisterChallengeResponse(BaseModel):
+    challenge_id: str
+    email: str  # the normalized address the code was sent to (the student just typed it)
+    expires_in: int  # seconds until the current code stops working
+    resend_available_in: int  # seconds until a new code may be requested
+    resends_left: int  # how many more codes this sign-up may send
+
+
+# Step 2: the challenge id and the six-digit code from the email.
+class RegisterVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    challenge_id: str = Field(min_length=20, max_length=64)
+    otp: str = Field(pattern=r"^\d{6}$")
+
+
+# Asking for a replacement code for one challenge.
+class RegisterResendRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    challenge_id: str = Field(min_length=20, max_length=64)
+
+
+# Answer to a successful verification: the new verified account and a normal NSUT Bites access token.
+class RegisterVerifyResponse(TokenResponse):
+    user: UserResponse

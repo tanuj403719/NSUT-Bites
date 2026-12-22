@@ -1,4 +1,4 @@
-import { MapPin, Ticket } from "lucide-react";
+import { FlaskConical, MapPin, Ticket } from "lucide-react";
 import { useSearchParams } from "react-router";
 import { DropTicket, DropTicketSkeleton } from "@/components/campus-drops/DropTicket";
 import { EmptyState } from "@/components/feedback/EmptyState";
@@ -36,7 +36,12 @@ export function CampusDropsPage() {
 
   return (
     <>
-      <PageHeader title="Campus Drops" description="Scheduled pickup slots on campus. Join one, choose your own food, and see your share of one group delivery estimate." />
+      <PageHeader title="Campus Drops" description="Join a pickup slot, choose your own food, and split one delivery estimate with everyone in it." />
+      {/* The simulation notice sits at the top, where it can't be missed (it used to be small print at the bottom). */}
+      <p role="note" className="mb-6 flex items-start gap-2.5 rounded-[var(--radius-control)] bg-kraft px-4 py-3 text-sm text-ink-2">
+        <FlaskConical className="mt-0.5 size-4 shrink-0 text-ink" aria-hidden />
+        <span><span className="font-semibold text-ink">Simulation.</span> Joining shows ordering intent only: NSUT Bites places no Swiggy order, takes no payment and arranges no delivery.</span>
+      </p>
 
       <section aria-labelledby="pickup-heading" className="mb-6">
         <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
@@ -81,7 +86,6 @@ export function CampusDropsPage() {
           {drops.data.items.map((drop) => <li key={drop.id}><DropTicket drop={drop} onCutoff={() => void drops.refetch()} /></li>)}
         </ul>
       )}
-      <p className="mt-8 max-w-prose text-[0.8125rem] text-ink-3">Campus Drop delivery is a simulation: joining shows ordering intent. No Swiggy order, payment, restaurant agreement or delivery partner is arranged by NSUT Bites.</p>
     </>
   );
 }

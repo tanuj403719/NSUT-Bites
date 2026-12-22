@@ -21,6 +21,17 @@ class SwiggyUnavailableError(SwiggyError):
     pass
 
 
+# Swiggy is limiting requests (HTTP 429, or the MCP equivalent JSON-RPC error -32000).
+# It is NOT a kind of SwiggyUnavailableError on purpose: an unavailable session may be retried once,
+# a rate-limited one must never be retried or reopened until the cooldown is over.
+# retry_after_seconds is Swiggy's Retry-After value when it sent one (Swiggy publishes no quota or reset time).
+class SwiggyRateLimitError(SwiggyError):
+    # Keeps a safe message and the optional wait (in seconds) Swiggy asked for.
+    def __init__(self, message: str = "Swiggy is limiting requests", retry_after_seconds: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
+
+
 # Swiggy answered, but the answer was not in the format the docs describe.
 class SwiggyInvalidResponseError(SwiggyError):
     pass

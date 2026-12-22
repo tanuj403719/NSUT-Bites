@@ -1761,3 +1761,174 @@ The design documents are `frontend/design_system.md`, `frontend/frontend_plan.md
 - **Swiggy's session-creation limit is unknown.** The new log message will show its HTTP status next time.
 - **Sessions are in memory,** for one backend worker only, as before.
 - **No backend discovery cache** (see the step 6 decision).
+
+## Task 09B - Email Verification and Submission Hardening
+
+### 1. Task Given
+Prepare NSUT Bites for tonight's submission without breaking working features:
+1. **Swiggy rate limits.** Add a dedicated `SwiggyRateLimitError` for HTTP 429 and the MCP equivalent, keeping `Retry-After`. After a rate limit there must be no automatic retry or session reopen. Add a bounded backend cooldown that covers per-user and aggregate limits, and a frontend cooldown message with retry and reconnect disabled.
+2. **Email OTP registration.** No account may exist before its email is verified. This needs:
+   - a pending-registration table and migration;
+   - `register/start`, `register/verify` and `register/resend`;
+   - HMAC-digested six-digit codes (10 minutes, 5 attempts, 60-second resend cooldown);
+   - per-challenge, per-email and per-IP limits that hold under concurrency;
+   - SMTP over TLS with an injected fake sender for tests;
+   - the old register endpoint closed.
+3. **Frontend.** A two-step sign-up (details, then the code) and the profile showing the real verification status.
+4. **Polish.** Less repetitive text, visible simulation notices, and a clear line between live and simulated data.
+5. **Submission readiness.** A full root README, the eight user journeys verified, and every check run. No Swiggy write actions, orders or payments, no deleted records, no commits and no deployment.
+
+### 2. Work Completed
+
+**Phase 1: Swiggy rate limits (backend)**
+- **New error:** `SwiggyRateLimitError` (in `app/exceptions/swiggy_exceptions.py`) carries `retry_after_seconds`. It is deliberately **not** a kind of `SwiggyUnavailableError`, because an unavailable session may be retried once and a rate-limited one may not.
+- **`translate_error`** in `client.py` detects a rate limit in three forms:
+  - **HTTP 429**, keeping `Retry-After` as seconds or as an HTTP date via `parse_retry_after`;
+  - **JSON-RPC `-32000`**, Swiggy's documented MCP form of a 429. The same code also means "method not allowed", so that message is excluded and unclear `-32000` errors count as rate limits (the safe side);
+  - **tool answers** whose error message mentions a rate limit.
+- **Connection manager:**
+  - **Bounded cooldown:** `bounded_cooldown_seconds` uses Retry-After or the default (120 s), clamped between 15 s and 1800 s.
+  - **Starting a cooldown:** `note_rate_limit` sets a cooldown for that student and an aggregate one for everyone (Swiggy has per-user and aggregate caps, and a 429 doesn't say which was hit).
+  - **Refusing locally:** during a cooldown, `use_provider` (checked before and after the student's lock) and `connect()` refuse without contacting Swiggy.
+  - **No retry or reopen:** `call_shared` never retries a rate limit and never opens a new session for it.
+  - **Reconnect can't skip it:** cooldowns are keyed by user id, not by connection.
+- **API answers:** `app/controllers/swiggy_rate_limit.py` builds one 429 answer (`code: SWIGGY_RATE_LIMITED`, `retry_after_seconds`, a `Retry-After` header) for restaurants, orders, Campus Finds and connect.
+  - `GET /swiggy/status` now returns `cooldown_seconds`.
+  - Campus Find re-verification stores the new reason `PROVIDER_RATE_LIMITED`.
+- **New settings:** `SWIGGY_RATE_LIMIT_DEFAULT/MIN/MAX_COOLDOWN_SECONDS`.
+
+**Phase 2: email OTP registration (backend)**
+- **Models:**
+  - `PendingRegistration` (`pending_registrations`) stores the random challenge id (unique), full name, normalized email, Argon2 hash, campus, OTP HMAC digest, expiry, failed attempts, send count, last sent time and created time. It has check constraints and indexes on email and created time.
+  - `AuthRateEvent` (`auth_rate_events`) stores the action and an HMAC key of the email or IP, so no raw IP is stored.
+- **Migration:** `9b3e5c1d7a20` only adds these two tables.
+- **OTP helpers (`app/core/otp.py`):**
+  - codes come from `secrets.randbelow`;
+  - challenge ids come from `secrets.token_urlsafe(32)`;
+  - the digest is HMAC-SHA256 over `challenge|email|code`, so a code is bound to one challenge and one email;
+  - comparison uses `hmac.compare_digest`.
+- **Email integration (`app/integrations/email/`):**
+  - an `EmailSender` protocol;
+  - `SmtpEmailSender`, which uses STARTTLS or implicit TLS with `ssl.create_default_context()` and never sends in clear text;
+  - `UnconfiguredEmailSender`, which always fails and never pretends;
+  - a factory and the `get_email_sender` dependency.
+- **`RegistrationService`:**
+  - **start:** hashes the password before taking any lock, cleans up expired challenges, checks per-email and per-IP send limits under advisory locks, stores the challenge, commits, then sends. If sending fails, the challenge is deleted.
+  - **resend:** locks the row, checks the cooldown, the attempt lock, the 5-codes-per-sign-up limit and the email/IP limits, then sets a new digest so the old code dies. Wrong-code counts are never reset.
+  - **verify:** locks the row, checks the email/IP failure limits, the attempt limit, expiry and the HMAC comparison. On success it creates `User(is_email_verified=True, is_campus_verified=False, is_active=True, role="student")` and deletes every pending sign-up for that email in one transaction. It returns a normal JWT.
+  - **existing emails:** an email that already has an account gets the same API answer plus a "you already have an account" email, so the API reveals nothing.
+- **Routes:**
+  - `POST /api/v1/auth/register/start` (202);
+  - `POST /api/v1/auth/register/verify` (201, token plus user);
+  - `POST /api/v1/auth/register/resend` (200);
+  - `POST /api/v1/auth/register` now answers **410** `EMAIL_VERIFICATION_REQUIRED` and never creates users.
+- **Legacy accounts** are not marked verified. They keep logging in by default. The new `REQUIRE_VERIFIED_EMAIL_FOR_LOGIN=true` refuses them with 403 `EMAIL_NOT_VERIFIED`, and only after a correct password.
+- **Settings:** `EMAIL_OTP_SECRET`, `OTP_*` limits and `SMTP_*`, all optional, so the app still starts without them. `.env.example` has placeholders only.
+- **Cleanup script:** `app/scripts/cleanup_pending_registrations.py`.
+
+**Phase 3: frontend authentication**
+- **`RegisterPage`:**
+  - **Step 1** (name, email, password, campus): "Send verification code".
+  - **Step 2** ("Check your email"): a six-box code field with the expiry countdown, the resend countdown and "send a new code", plus messages for wrong codes (tries left), expiry, too many attempts ("Start again") and delivery failure.
+  - **Change email** goes back to step 1.
+  - The code auto-submits when the sixth digit arrives.
+- **`OtpInput`:** one real input (`inputmode="numeric"`, `autocomplete="one-time-code"`) drawn as six boxes, so paste, autofill and screen readers work.
+- **`AuthContext`:** `startRegistration`, `resendRegistrationCode` and `completeRegistration`. The token comes from verify. The password and code live only in component memory, never in localStorage or sessionStorage.
+- **Profile:** a Verified (green) or Not verified (amber) tag from the real `is_email_verified`. Campus stays "Not verified".
+- **`errors.ts`:**
+  - new kinds `provider-rate-limited` and `email-unavailable`;
+  - OTP reason codes;
+  - reason codes are now checked before plain 503/429, so email problems are no longer shown as "reconnect Swiggy".
+- **Swiggy cooldown in the UI:** `utils/swiggyCooldown.ts` and `useSwiggyCooldown`, filled from 429 answers (in the API client) and from `/swiggy/status`.
+  - `ErrorState` shows the countdown and disables "Try again".
+  - The Swiggy page disables Connect/Reconnect ("Wait m:ss").
+  - Activity's "Check again" waits out the pause.
+  - Home's Swiggy card shows the pause.
+
+**Phase 4: polish (timeboxed, no redesign)**
+- **Campus Drops:** the simulation notice moved from small print at the bottom to a visible note under the title, and the header text was shortened.
+- **Restaurants header and Home search band:** they no longer say "Live" in every mode. The per-result "Live from Swiggy" / "Mock data" tag decides.
+
+**Phase 5: submission readiness**
+- **Root `README.md`** (it was one line) now covers:
+  - the description and the problem;
+  - the features, and live versus simulated;
+  - the architecture and setup (Docker, backend, frontend);
+  - environment variables, including exact local SMTP steps;
+  - migrations, tests, the demo walkthrough and limitations.
+- **`tests/test_submission_journeys.py`** walks all eight journeys through the real API in mock mode.
+
+### 3. Problems Faced
+1. **The tests created users through the old `/auth/register`** (`test_auth.py`, `test_restaurants.py`, `test_swiggy_connection.py`). Closing the endpoint would have broken about 100 tests.
+2. **Swiggy's `-32000` code is shared** between too-many-requests and method-not-allowed, and Swiggy documents no symbolic error code, no `Retry-After` format and no quotas.
+3. **Lock ordering.** Concurrent sign-ups could slip past "count, then add" limits. Row locks plus advisory locks risk deadlocks if taken in different orders.
+4. **The frontend mapped every 503 to "Reconnect Swiggy",** which would have mislabelled the new email errors.
+5. **A guard test** (`test_no_rewards_or_orders`) lists every allowed table, so the two new tables failed it.
+6. **Mistakes in my own new tests:**
+   - two fake clients were created up front, so the "one session" count was wrong;
+   - the restaurant search is a GET, not a POST;
+   - the restaurant id field is named `restaurant_id`;
+   - the frontend tests needed an explicit `cleanup()` because Vitest runs without globals here;
+   - one hook called `Date.now()` during render, which the React purity lint rule forbids.
+7. **`backend/.env` has no SMTP settings or `EMAIL_OTP_SECRET`,** so no real email could be sent.
+
+### 4. Solutions
+1. **A shared `register_verified` test helper** (in `conftest.py`) goes through start, the emailed code and verify, using an autouse `FakeEmailSender` and a test-only OTP secret. The old helpers now call it.
+2. **Swiggy's rate-limit docs** (and its errors reference) were read first. `-32000` counts as a rate limit unless the message says "method not allowed". Both `Retry-After` forms are parsed, and the cooldown is our own bounded wait, never a promised reset time.
+3. **Locks are always taken in one order:** the pending row first, then advisory locks sorted by key, held until commit. `start` takes advisory locks only and never waits for a row. Concurrency tests prove it, with real threads in a temporary database.
+4. **Reason codes are checked before status numbers** in `toApiError`.
+5. **The two auth-only tables were added** to the guard test's allowed list. It still forbids reward and order tables.
+6. **Each test mistake was fixed in the test itself,** and the hook now lets `useCountdown` handle past times.
+7. **Registration refuses with 503 `EMAIL_VERIFICATION_UNAVAILABLE`** until SMTP is configured. Nothing is faked. Setup steps are in the README and the pending section below.
+
+### 5. Testing Results (actual)
+- **Migration:**
+  - `alembic upgrade head` ran `41b84a20d888 -> 9b3e5c1d7a20`, adding two tables only;
+  - `alembic check` reported "No new upgrade operations detected".
+- **Backend: `uv run pytest -q` → 598 passed** (544 before this task). New files:
+  - `test_swiggy_rate_limit.py`, **16 tests:** 429 with seconds and date Retry-After, exception groups, `-32000` versus method-not-allowed, the tool-envelope message, bounded cooldown, no retry, no reopen during the cooldown, refusal for every student, reconnect refused, never shortened, the Campus Find reason, and API 429 plus status `cooldown_seconds` plus the reconnect 429;
+  - `test_registration_otp.py`, **32 tests:**
+    - start creates no user or token and stores only a digest and a hash;
+    - the code is bound to its challenge and email;
+    - success, replay (410), wrong code, missing and malformed codes (422), unknown challenge;
+    - another challenge's code, expiry, the attempt lock (the right code is refused after 5 wrong);
+    - the resend cooldown and the invalidated old code, resend not resetting attempts, the per-sign-up send limit;
+    - per-email, per-IP and failed-verify limits (by email and by IP), resends counting towards limits;
+    - failed delivery and failed resend create nothing, an unconfigured sender refuses, codes never appear in logs or answers;
+    - two challenges for one email, and cleanup;
+    - SMTP STARTTLS before login with certificate checks, no clear-text fallback, implicit TLS;
+  - `test_registration_concurrency.py`, **4 tests** with 12 real threads in a temporary database:
+    - the right code 12 times at once gives exactly 1 user;
+    - 12 wrong codes give exactly 5 attempts and then a lock;
+    - 12 resends give exactly 1 pass;
+    - 12 starts for one email give exactly 5 sends;
+  - `test_submission_journeys.py`, **1 test:** all 8 journeys in mock mode;
+  - `test_auth.py`, rewritten:
+    - the old `/register` answers 410 and creates no user;
+    - a duplicate email gets a note, not a code;
+    - the legacy-account login behaviour.
+- **Frontend:**
+  - `npm run typecheck` passes;
+  - `npm run lint` reports 0 problems;
+  - **`npm test` → 39/39** (27 before). New `registration.test.tsx` has 12 tests covering: the OTP input (paste and attributes), error mapping (rate limit, email 503, tries left, no retry on 429), the cooldown store and the disabled "Try again", and the two-step flow (Home after verify, password and code never stored, wrong code, Start again, delivery failure, resend countdown).
+  - `npm run build` passes at 531.77 KB. The existing "chunk larger than 500 kB" warning was already there before this task (521 KB).
+- **Not run:**
+  - **a real email send:** no SMTP credentials are configured;
+  - **any live Swiggy call:** none was made, as the task asked;
+  - **the 8 journeys in a browser:** they were verified in-process through the API in mock mode, not clicked through;
+  - **anything against your port 8000 backend:** it still runs code from before Task 08A until you restart it.
+
+### 6. Manual Testing Instructions
+1. **Configure email** (see "Setting up email locally" in `README.md`). In `backend/.env`, set `EMAIL_OTP_SECRET` to a new 48-character secret, plus `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURITY`, `SMTP_USERNAME`, `SMTP_PASSWORD` and `SMTP_FROM_EMAIL`.
+2. **Restart the backend:** `cd backend && uv run uvicorn app.main:app --port 8000`.
+3. **Register.** Open http://localhost:5173/register and enter a name, your email and a password. The code email should arrive. Try a wrong code (it shows the tries left), wait 60 s and "send a new code" (the old code then fails), then enter the right code: you land on Home. The Profile shows E-mail Verified and Campus Not verified.
+4. **Old endpoint.** In http://localhost:8000/docs, `POST /api/v1/auth/register` answers 410.
+5. **Rate limits.** If Swiggy ever answers 429, menus, searches and orders show "Swiggy asked us to slow down" with a countdown. "Try again" and Connect/Reconnect stay disabled until it ends, and `GET /api/v1/swiggy/status` shows `cooldown_seconds`.
+6. **Cleanup (optional):** `uv run python -m app.scripts.cleanup_pending_registrations`.
+
+### 7. Pending Work
+- **Real email smoke test:** waits for your SMTP credentials (not attempted without your approval).
+- **Restart your port 8000 backend** to load Task 08A, 09A and 09B, then reconnect Swiggy.
+- **Click-through check of the 8 journeys in the browser,** and in live mode if Swiggy is not rate-limiting.
+- **Legacy unverified accounts** have no self-service "verify my email" flow yet.
+- **Per-IP limits** see one shared local address behind the Vite proxy. A deployment would need a trusted-proxy setting.

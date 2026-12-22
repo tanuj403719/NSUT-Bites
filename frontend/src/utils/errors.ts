@@ -8,6 +8,8 @@ export type ApiErrorKind =
   | "swiggy-reconnect"
   | "provider-timeout"
   | "provider-unavailable"
+  | "provider-rate-limited"
+  | "email-unavailable"
   | "validation"
   | "conflict"
   | "cooldown"
@@ -35,25 +37,45 @@ const CODE_MESSAGES: Record<string, string> = {
   OPERATOR_REQUIRED: "Only campus operators can do this.",
   CAMPUS_DROP_NOT_FOUND: "That Campus Drop could not be found.",
   SELF_VOTE_NOT_ALLOWED: "You can't mark your own review as helpful.",
+  OTP_INCORRECT: "That code isn't right.",
+  OTP_EXPIRED: "This code has expired. Send a new code.",
+  OTP_TOO_MANY_ATTEMPTS: "Too many wrong codes for this sign-up. Please start again.",
+  OTP_CHALLENGE_INVALID: "This sign-up has expired or was already completed. Please start again.",
+  OTP_RESEND_COOLDOWN: "Please wait a moment before asking for a new code.",
+  OTP_RATE_LIMITED: "Too many verification requests. Please wait and try again later.",
+  EMAIL_DELIVERY_FAILED: "We couldn't send the verification email. Check the address and try again in a minute.",
+  EMAIL_VERIFICATION_UNAVAILABLE: "Email verification isn't set up on this server yet, so new accounts can't be created right now.",
+  EMAIL_ALREADY_REGISTERED: "This email already has an account. Log in instead.",
 };
 
+// Reason codes that mean "email could not be used" (they arrive as 503 but are not about Swiggy).
+const EMAIL_CODES = new Set(["EMAIL_DELIVERY_FAILED", "EMAIL_VERIFICATION_UNAVAILABLE"]);
+
 // Reads the "detail" of a FastAPI error, which can be a string, {code, message} or a validation list.
-function readDetail(detail: unknown): { code: string | null; message: string | null } {
-  if (typeof detail === "string") return { code: null, message: detail };
+// A backend message is preferred over CODE_MESSAGES when it carries numbers (tries left, seconds to wait).
+function readDetail(detail: unknown): { code: string | null; message: string | null; retryAfter: number | null } {
+  if (typeof detail === "string") return { code: null, message: detail, retryAfter: null };
   if (Array.isArray(detail)) {
     const first = detail[0] as { msg?: string; loc?: unknown[] } | undefined;
     const field = Array.isArray(first?.loc) ? String(first?.loc[first.loc.length - 1] ?? "") : "";
     const message = first?.msg ? `${field && field !== "body" ? `${field}: ` : ""}${first.msg}` : null;
-    return { code: "VALIDATION_ERROR", message };
+    return { code: "VALIDATION_ERROR", message, retryAfter: null };
   }
   if (detail && typeof detail === "object") {
-    const record = detail as { code?: unknown; message?: unknown };
+    const record = detail as { code?: unknown; message?: unknown; retry_after_seconds?: unknown };
     return {
       code: typeof record.code === "string" ? record.code : null,
       message: typeof record.message === "string" ? record.message : null,
+      retryAfter: typeof record.retry_after_seconds === "number" && record.retry_after_seconds > 0 ? record.retry_after_seconds : null,
     };
   }
-  return { code: null, message: null };
+  return { code: null, message: null, retryAfter: null };
+}
+
+// Reads a whole-seconds Retry-After header, or null.
+function readRetryAfter(headers: unknown): number | null {
+  const value = Number((headers as Record<string, unknown> | undefined)?.["retry-after"]);
+  return Number.isFinite(value) && value > 0 ? value : null;
 }
 
 // Turns anything thrown by a request into an ApiError with a message a student can act on.
@@ -65,19 +87,22 @@ export function toApiError(error: unknown): ApiError {
     return { kind: "network", status: null, code: null, message: "Can't reach NSUT Bites right now. Check your connection and try again.", retryAfterSeconds: null };
   }
   const status = error.response.status;
-  const { code, message } = readDetail((error.response.data as { detail?: unknown } | undefined)?.detail);
-  const friendly = (code && CODE_MESSAGES[code]) || message || "Something went wrong. Please try again.";
+  const { code, message, retryAfter } = readDetail((error.response.data as { detail?: unknown } | undefined)?.detail);
+  // For sign-up codes the backend message carries the numbers ("2 tries left", "wait 40 seconds"), so it wins.
+  const numbered = code?.startsWith("OTP_") && message && /\d/.test(message) ? message : null;
+  const friendly = numbered || (code && CODE_MESSAGES[code]) || message || "Something went wrong. Please try again.";
   const base = { status, code, retryAfterSeconds: null as number | null };
+  const waitSeconds = readRetryAfter(error.response.headers) ?? retryAfter;
 
   if (status === 401) return { ...base, kind: "expired-session", message: "Your session has ended. Please log in again." };
   if (code === "SWIGGY_CONNECTION_REQUIRED") return { ...base, kind: "swiggy-not-connected", message: CODE_MESSAGES.SWIGGY_CONNECTION_REQUIRED };
+  // Checked before the plain status numbers: these 429/503 answers are not "reconnect Swiggy".
+  if (code === "SWIGGY_RATE_LIMITED") return { ...base, kind: "provider-rate-limited", message: friendly, retryAfterSeconds: waitSeconds };
+  if (code && EMAIL_CODES.has(code)) return { ...base, kind: "email-unavailable", message: friendly };
   if (status === 503) return { ...base, kind: "swiggy-reconnect", message: "Swiggy needs you to reconnect your account." };
   if (status === 504) return { ...base, kind: "provider-timeout", message: "Swiggy took too long to answer. Please try again." };
   if (status === 502) return { ...base, kind: "provider-unavailable", message: "Swiggy is unavailable right now. Please try again in a moment." };
-  if (status === 429) {
-    const header = Number(error.response.headers?.["retry-after"]);
-    return { ...base, kind: "cooldown", message: friendly, retryAfterSeconds: Number.isFinite(header) && header > 0 ? header : null };
-  }
+  if (status === 429) return { ...base, kind: "cooldown", message: friendly, retryAfterSeconds: waitSeconds };
   if (status === 422) return { ...base, kind: "validation", message: friendly };
   if (status === 409) return { ...base, kind: "conflict", message: friendly };
   if (status === 403) return { ...base, kind: "forbidden", message: friendly };

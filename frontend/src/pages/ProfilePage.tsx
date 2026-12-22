@@ -25,7 +25,14 @@ export function ProfilePage() {
         <dl className="grid gap-3 text-[0.9375rem] sm:grid-cols-2">
           <div><dt className="text-[0.8125rem] text-ink-3">Campus</dt><dd className="font-semibold">{env.campusLabel} <Tag tone="amber" className="ml-1">Not verified</Tag></dd></div>
           <div><dt className="text-[0.8125rem] text-ink-3">Account type</dt><dd className="font-semibold capitalize">{user.role}</dd></div>
-          <div><dt className="text-[0.8125rem] text-ink-3">E-mail</dt><dd className="font-semibold">{user.is_email_verified ? "Verified" : "Not verified"}</dd></div>
+          <div>
+            <dt className="text-[0.8125rem] text-ink-3">E-mail</dt>
+            <dd className="font-semibold">
+              {user.is_email_verified ? <Tag tone="green">Verified</Tag> : <Tag tone="amber">Not verified</Tag>}
+              {/* Only accounts created before email codes existed can be unverified; nothing verifies them silently. */}
+              {!user.is_email_verified ? <span className="mt-1 block text-[0.8125rem] font-normal text-ink-2">This account was created before email verification.</span> : null}
+            </dd>
+          </div>
           <div><dt className="text-[0.8125rem] text-ink-3">Member since</dt><dd className="font-semibold">{formatDayTime(user.created_at)}</dd></div>
         </dl>
       </section>

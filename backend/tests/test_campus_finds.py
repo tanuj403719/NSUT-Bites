@@ -428,7 +428,9 @@ def test_no_rewards_or_orders(client, campus, world) -> None:
     review_after(client, campus, world, 3)
     assert set(Base.metadata.tables) == {"campuses", "users", "campus_finds", "campus_find_votes",
                                      "campus_pickup_points", "campus_drops", "campus_drop_participants",
-                                         "campus_drop_menu_items", "campus_drop_baskets", "campus_drop_basket_items"}
+                                         "campus_drop_menu_items", "campus_drop_baskets", "campus_drop_basket_items",
+                                         # Task 09B email sign-up tables (auth only: no reward, wallet or order data)
+                                         "pending_registrations", "auth_rate_events"}
     assert ALLOWED_TOOLS == {"search_restaurants", "get_restaurant_menu", "search_menu",
                              "get_addresses", "get_food_orders", "get_food_order_details"}
 

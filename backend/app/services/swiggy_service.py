@@ -1,3 +1,4 @@
+import math
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -51,14 +52,18 @@ class SwiggyService:
             )
         return SwiggyConnectResponse(status=connection.status.value)
 
-    # Returns this student's connection state (nobody else's).
+    # Returns this student's connection state (nobody else's), plus any rate-limit cooldown still running.
     def get_connection_status(self, user_id: uuid.UUID) -> SwiggyStatusResponse:
         status, error = self._manager.get_status(user_id)
         message = STATUS_MESSAGES[status]
         if status == ConnectionStatus.FAILED and error:
             message = f"{message} Reason: {error}"
+        remaining = self._manager.cooldown_remaining(user_id)
         return SwiggyStatusResponse(
-            status=status.value, connected=status == ConnectionStatus.CONNECTED, message=message
+            status=status.value,
+            connected=status == ConnectionStatus.CONNECTED,
+            message=message,
+            cooldown_seconds=math.ceil(remaining) if remaining > 0 else None,
         )
 
     # Disconnects this student. By default only local data is cleared; Swiggy's own session is kept.

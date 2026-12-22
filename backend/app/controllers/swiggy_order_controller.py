@@ -8,8 +8,10 @@ from app.exceptions.swiggy_exceptions import (
     SwiggyError,
     SwiggyNoAddressError,
     SwiggyOrderReferenceError,
+    SwiggyRateLimitError,
     SwiggyTimeoutError,
 )
+from app.controllers.swiggy_rate_limit import swiggy_rate_limit_to_http
 from app.schemas.swiggy_order_schema import OrderDetailsResponse, OrderHistoryResponse
 from app.services.swiggy_order_service import SwiggyOrderService
 
@@ -30,6 +32,8 @@ def swiggy_error_to_http(error: SwiggyError) -> HTTPException:
                 "finish the login in your browser, then try again.",
             },
         )
+    if isinstance(error, SwiggyRateLimitError):
+        return swiggy_rate_limit_to_http(error)
     if isinstance(error, SwiggyOrderReferenceError):
         return HTTPException(
             status.HTTP_404_NOT_FOUND,

@@ -23,6 +23,7 @@ from app.exceptions.swiggy_exceptions import (
     SwiggyAuthRequiredError,
     SwiggyConnectionRequiredError,
     SwiggyError,
+    SwiggyRateLimitError,
     SwiggyTimeoutError,
 )
 from app.models.campus_find import LIVE_DATA_SOURCE, REQUIRED_PURCHASE_COUNT, CampusFind
@@ -60,6 +61,7 @@ REASON_MESSAGES = {
     "ORIGINAL_PURCHASE_NOT_VERIFIED": "The original purchase could not be confirmed again. The review stays pending.",
     "PROVIDER_TIMEOUT": "Swiggy did not respond in time. The review stays pending; try again later.",
     "PROVIDER_UNAVAILABLE": "Swiggy could not be reached. The review stays pending; try again later.",
+    "PROVIDER_RATE_LIMITED": "Swiggy is limiting requests right now. The review stays pending; check again after the wait.",
     "SWIGGY_CONNECTION_REQUIRED": "Reconnect your Swiggy account, then check again. The review stays pending.",
     "SWIGGY_CONNECTION_CHANGED": "Your Swiggy connection changed during the check. The review stays pending.",
 }
@@ -72,6 +74,8 @@ def _utc_now() -> datetime:
 
 # Picks a safe reason code for a Swiggy problem that happened during re-verification.
 def _reason_for_provider_error(error: SwiggyError) -> str:
+    if isinstance(error, SwiggyRateLimitError):
+        return "PROVIDER_RATE_LIMITED"
     if isinstance(error, SwiggyTimeoutError):
         return "PROVIDER_TIMEOUT"
     if isinstance(error, (SwiggyConnectionRequiredError, SwiggyAuthRequiredError)):

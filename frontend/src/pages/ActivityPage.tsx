@@ -60,7 +60,8 @@ function MyFindCard({ find }: { find: CampusFindOwnerResponse }) {
       onSuccess: (result) => toast.message(result.message),
       onError: (error) => {
         const apiError = toApiError(error);
-        if (apiError.kind === "cooldown" && apiError.retryAfterSeconds) startCooldown(apiError.retryAfterSeconds);
+        // The review's own check cooldown, or a Swiggy rate-limit pause: either way "Check again" waits.
+        if ((apiError.kind === "cooldown" || apiError.kind === "provider-rate-limited") && apiError.retryAfterSeconds) startCooldown(apiError.retryAfterSeconds);
         toast.error(apiError.message);
       },
     });

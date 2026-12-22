@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 from mcp.shared.auth import OAuthToken
 
+from conftest import register_verified
 from app.core.config import settings
 from app.core.database import get_db
 from app.exceptions.swiggy_exceptions import SwiggyAuthRequiredError
@@ -128,7 +129,7 @@ def live_client(db_session, monkeypatch) -> Generator[TestClient, None, None]:
 # Registers and logs in a new NSUT Bites user; returns (headers, user_id).
 def make_user(client: TestClient, campus: Campus) -> tuple[dict[str, str], str]:
     email = f"{uuid.uuid4().hex[:8]}@example.com"
-    client.post("/api/v1/auth/register", json={"full_name": "T", "email": email, "password": PASSWORD, "campus_slug": campus.slug})
+    register_verified(client, campus, email=email, password=PASSWORD)  # start -> emailed code -> verify
     token = client.post("/api/v1/auth/login", json={"email": email, "password": PASSWORD}).json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
     return headers, client.get("/api/v1/users/me", headers=headers).json()["id"]

@@ -12,9 +12,11 @@ import { env } from "@/config/env";
 import { useAuth } from "@/context/AuthContext";
 import { useFindsFeed } from "@/hooks/useCampusFinds";
 import { useDrops, usePickupPoints } from "@/hooks/useCampusDrops";
+import { useSwiggyCooldown } from "@/hooks/useSwiggyCooldown";
 import { useSwiggyStatus } from "@/hooks/useSwiggyStatus";
 import { toApiError } from "@/utils/errors";
 import { cn } from "@/utils/cn";
+import { formatCountdown } from "@/utils/time";
 import pavBhajiPhoto from "@/assets/food/pav-bhaji.webp";
 
 // "Good morning/afternoon/evening" by India time.
@@ -46,6 +48,7 @@ export function HomePage() {
   const trending = useFindsFeed({ sort: "trending" }, 3);
   const drops = useDrops({ status: "open" });
   const swiggy = useSwiggyStatus();
+  const swiggyCooldown = useSwiggyCooldown(); // seconds left in a Swiggy rate-limit pause (0 = none)
   const points = usePickupPoints();
   const pointNames = points.data?.items.map((point) => point.name.replace(/ (Common )?Pickup$/, "")).join(" · ");
   const firstName = user?.full_name.trim().split(/\s+/)[0] ?? "";
@@ -80,7 +83,7 @@ export function HomePage() {
                 </div>
                 <Button type="submit" variant="dark" size="lg" className="shrink-0">Search</Button>
               </div>
-              <p className="text-sm font-medium">Live restaurants and dishes near campus, through your Swiggy connection.</p>
+              <p className="text-sm font-medium">Restaurants and dishes near campus, read-only through Swiggy.</p>
             </form>
             <div className="relative hidden min-h-56 md:block">
               <img src={pavBhajiPhoto} alt="Pav bhaji on a steel plate" width={960} height={673} fetchPriority="high" className="absolute inset-0 size-full object-cover" />
@@ -168,8 +171,11 @@ export function HomePage() {
         ) : (
           <div className="mt-3 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
             <p className="flex items-center gap-2 text-[0.9375rem] text-ink-2">
-              <span aria-hidden className={cn("size-2.5 shrink-0 rounded-full", swiggy.data?.connected ? "bg-green" : "bg-amber-ink")} />
-              {swiggy.isError ? "Couldn't check your Swiggy connection." : swiggy.data?.connected ? "Connected — your past orders can verify your Campus Finds." : "Not connected. Connect to see past orders and share finds."}
+              <span aria-hidden className={cn("size-2.5 shrink-0 rounded-full", swiggy.data?.connected && swiggyCooldown <= 0 ? "bg-green" : "bg-amber-ink")} />
+              {swiggy.isError ? "Couldn't check your Swiggy connection."
+                : swiggyCooldown > 0 ? <span>Swiggy is limiting requests. Paused for <span className="font-semibold tabular-nums">{formatCountdown(swiggyCooldown)}</span>.</span>
+                : swiggy.data?.connected ? "Connected — your past orders can verify your Campus Finds."
+                : "Not connected. Connect to see past orders and share finds."}
             </p>
             <div className="flex shrink-0 flex-wrap gap-2">
               {swiggy.data?.connected ? (

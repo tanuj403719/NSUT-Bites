@@ -10,10 +10,12 @@ from app.exceptions.swiggy_exceptions import (
     SwiggyError,
     SwiggyInvalidResponseError,
     SwiggyNoAddressError,
+    SwiggyRateLimitError,
     SwiggyTimeoutError,
     SwiggyToolError,
     SwiggyUnavailableError,
 )
+from app.controllers.swiggy_rate_limit import swiggy_rate_limit_to_http
 from app.schemas.restaurant_schema import (
     MenuSearchResponse,
     RestaurantMenuResponse,
@@ -38,6 +40,8 @@ def _to_http_error(error: SwiggyError) -> HTTPException:
                 "finish the login in your browser, then try again.",
             },
         )
+    if isinstance(error, SwiggyRateLimitError):  # checked early: never shown as a plain "unavailable"
+        return swiggy_rate_limit_to_http(error)
     if isinstance(error, SwiggyAuthRequiredError):
         return HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,

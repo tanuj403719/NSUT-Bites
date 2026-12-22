@@ -2,7 +2,8 @@ import asyncio
 import json
 import time
 from contextlib import AsyncExitStack
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -16,6 +17,7 @@ from app.exceptions.swiggy_exceptions import (
     SwiggyAuthorizationError,
     SwiggyAuthRequiredError,
     SwiggyInvalidResponseError,
+    SwiggyRateLimitError,
     SwiggyTimeoutError,
     SwiggyToolError,
     SwiggyToolNotAllowedError,
@@ -38,6 +40,36 @@ PLAIN_TEXT_KEY = "__plain_text__"
 
 # JSON-RPC code Swiggy uses for "unauthenticated or expired".
 AUTH_ERROR_CODE = -32001
+# JSON-RPC code Swiggy documents for "too-many-requests / method-not-allowed" (the MCP form of HTTP 429).
+# The same number is shared with method-not-allowed, so the message decides (Swiggy has no symbolic code).
+RATE_LIMIT_ERROR_CODE = -32000
+# Words that mark a rate-limit message (from Swiggy or from the HTTP layer underneath).
+_RATE_LIMIT_WORDS = re.compile(r"rate.?limit|too many requests|\b429\b", re.IGNORECASE)
+
+
+# Reads a Retry-After header: either whole seconds ("120") or an HTTP date. Returns seconds, or None.
+# Swiggy documents the header but not its format, so both standard forms are accepted.
+def parse_retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    value = value.strip()
+    if value.isdigit():
+        return float(value)
+    try:
+        moment = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return max(0.0, (moment - datetime.now(timezone.utc)).total_seconds())
+
+
+# True when a JSON-RPC error is Swiggy's rate-limit error: code -32000 unless it says "method not allowed",
+# or any message that talks about a rate limit. Unclear -32000 errors count as rate limits (the safe choice).
+def is_rate_limit_rpc_error(code: object, message: str) -> bool:
+    if code == RATE_LIMIT_ERROR_CODE:
+        return "method not allowed" not in message.lower()
+    return bool(_RATE_LIMIT_WORDS.search(message))
 
 
 # Digs through (nested) ExceptionGroups and returns the real underlying errors.
@@ -103,7 +135,7 @@ def _describe_result(result: Any) -> str:
 def translate_error(error: BaseException) -> Exception:
     for leaf in _flatten_errors(error):
         if isinstance(leaf, (SwiggyAuthorizationError, SwiggyAuthRequiredError, SwiggyTimeoutError, SwiggyUnavailableError,
-                             SwiggyInvalidResponseError, SwiggyToolError, SwiggyToolNotAllowedError)):
+                             SwiggyInvalidResponseError, SwiggyToolError, SwiggyToolNotAllowedError, SwiggyRateLimitError)):
             return leaf
         if isinstance(leaf, (OAuthFlowError, OAuthRegistrationError, OAuthTokenError)):
             return SwiggyAuthRequiredError(f"Swiggy authorization failed: {_sanitize_message(str(leaf))}")
@@ -115,16 +147,20 @@ def translate_error(error: BaseException) -> Exception:
                 return SwiggyAuthRequiredError("Swiggy requires a valid access token")
             if status == 504:
                 return SwiggyTimeoutError("Swiggy did not respond in time")
-            # Keep the HTTP status (and a numeric Retry-After, if any) in our message so the server log shows
-            # WHY, for example a rate limit (429). Only numbers are kept; never headers' other values or bodies.
-            retry_after = leaf.response.headers.get("retry-after", "")
-            wait_hint = f", retry after {retry_after}s" if retry_after.isdigit() else ""
+            # Only the parsed number of seconds is kept from Retry-After; never other headers or bodies.
+            retry_after = parse_retry_after(leaf.response.headers.get("retry-after"))
+            wait_hint = f", retry after {retry_after:.0f}s" if retry_after is not None else ""
+            if status == 429:  # Swiggy's documented rate-limit answer
+                return SwiggyRateLimitError(f"Swiggy is limiting requests (HTTP 429{wait_hint})", retry_after)
+            # Keep the HTTP status (and Retry-After, if any) in our message so the server log shows WHY.
             return SwiggyUnavailableError(f"Swiggy is unavailable (HTTP {status}{wait_hint})")
         if isinstance(leaf, McpError):
             code = getattr(leaf.error, "code", None)
             text = str(getattr(leaf.error, "message", ""))
             if code == AUTH_ERROR_CODE or "401" in text or "Unauthorized" in text:
                 return SwiggyAuthRequiredError("Swiggy requires a valid access token")
+            if is_rate_limit_rpc_error(code, text):  # the MCP form of a 429 (JSON-RPC -32000)
+                return SwiggyRateLimitError(f"Swiggy is limiting requests (JSON-RPC {code})")
             if "timed out" in text.lower():
                 return SwiggyTimeoutError("Swiggy did not respond in time")
             return SwiggyUnavailableError("Swiggy returned a protocol error")
@@ -302,6 +338,8 @@ class SwiggyMcpClient:
             error_info = payload.get("error") if isinstance(payload, dict) else None
             reason = error_info.get("message") if isinstance(error_info, dict) else None
             suffix = f": {_sanitize_message(str(reason), 200)}" if reason else ""
+            if reason and _RATE_LIMIT_WORDS.search(str(reason)):  # a tool answer that says we are rate limited
+                raise SwiggyRateLimitError(f"Swiggy is limiting requests{suffix}")
             raise SwiggyToolError(f"Swiggy could not complete the request{suffix}")
         if not isinstance(payload, dict):
             raise SwiggyInvalidResponseError(f"Swiggy returned no structured result ({_describe_result(result)})")

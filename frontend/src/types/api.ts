@@ -21,6 +21,22 @@ export interface TokenResponse {
   token_type?: string;
   expires_in: number;
 }
+/** Answer to sign-up step 1 and to "send a new code". It never contains the code itself. */
+export interface RegisterChallengeResponse {
+  challenge_id: string;
+  email: string;
+  expires_in: number;
+  resend_available_in: number;
+  resends_left: number;
+}
+export interface RegisterVerifyRequest {
+  challenge_id: string;
+  otp: string;
+}
+/** Answer to a verified code: the new (email-verified) account and a normal access token. */
+export interface RegisterVerifyResponse extends TokenResponse {
+  user: UserResponse;
+}
 export interface UserResponse {
   id: Uuid;
   campus_id: Uuid;
@@ -45,6 +61,8 @@ export interface SwiggyStatusResponse {
   status: SwiggyConnectionStatus;
   connected: boolean;
   message: string;
+  /** Seconds left in NSUT Bites' pause after Swiggy rate-limited it (null = none). Not a Swiggy reset time. */
+  cooldown_seconds?: number | null;
 }
 export interface SwiggyDisconnectResponse {
   status: SwiggyConnectionStatus;

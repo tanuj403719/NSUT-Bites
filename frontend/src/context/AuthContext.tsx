@@ -5,8 +5,9 @@ import { queryKeys } from "@/config/queryKeys";
 import { setUnauthorizedHandler } from "@/services/apiClient";
 import * as authService from "@/services/authService";
 import { clearSession, readSession, saveSession, type StoredSession } from "@/services/session";
-import type { UserResponse } from "@/types/api";
+import type { RegisterChallengeResponse, UserResponse } from "@/types/api";
 import { toApiError, type ApiError } from "@/utils/errors";
+import { resetSwiggyCooldown } from "@/utils/swiggyCooldown";
 
 export type SessionEndReason = "expired" | "logged-out" | null;
 
@@ -19,7 +20,12 @@ interface AuthContextValue {
   profileError: ApiError | null;
   retryProfile: () => void;
   login: (email: string, password: string) => Promise<UserResponse>;
-  register: (fullName: string, email: string, password: string) => Promise<UserResponse>;
+  /** Sign-up step 1: emails a code. No account and no session yet. */
+  startRegistration: (fullName: string, email: string, password: string) => Promise<RegisterChallengeResponse>;
+  /** Emails a replacement code for the same sign-up. */
+  resendRegistrationCode: (challengeId: string) => Promise<RegisterChallengeResponse>;
+  /** Sign-up step 2: a correct code creates the verified account and logs in. */
+  completeRegistration: (challengeId: string, otp: string) => Promise<UserResponse>;
   logout: () => void;
 }
 
@@ -37,6 +43,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     (reason: Exclude<SessionEndReason, null>) => {
       clearSession();
       queryClient.clear();
+      resetSwiggyCooldown();
       setSession(null);
       setEndReason(reason);
     },
@@ -77,13 +84,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [queryClient],
   );
 
-  // Registers on the configured campus, then logs straight in with the same details.
-  const register = useCallback(
-    async (fullName: string, email: string, password: string) => {
-      await authService.register({ full_name: fullName.trim(), email: email.trim(), password, campus_slug: env.campusSlug });
-      return login(email, password);
+  // Sign-up step 1 on the configured campus. The password goes only to the backend (never to browser storage).
+  const startRegistration = useCallback(
+    (fullName: string, email: string, password: string) =>
+      authService.startRegistration({ full_name: fullName.trim(), email: email.trim(), password, campus_slug: env.campusSlug }),
+    [],
+  );
+
+  // Asks for a replacement code for the same sign-up.
+  const resendRegistrationCode = useCallback((challengeId: string) => authService.resendRegistrationCode(challengeId), []);
+
+  // Sign-up step 2: verifies the code; the backend creates the account and returns a normal access token,
+  // which starts the session exactly like a login (fresh cache, profile known before resolving).
+  const completeRegistration = useCallback(
+    async (challengeId: string, otp: string) => {
+      const result = await authService.verifyRegistration({ challenge_id: challengeId, otp });
+      queryClient.clear();
+      const saved = saveSession(result.access_token, result.expires_in);
+      setEndReason(null);
+      queryClient.setQueryData(queryKeys.me, result.user);
+      setSession(saved);
+      return result.user;
     },
-    [login],
+    [queryClient],
   );
 
   // Logs out on request.
@@ -95,9 +118,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const profileError = session && !user && meQuery.isError ? toApiError(meQuery.error) : null;
     return {
       status, user, isOperator: Boolean(user && OPERATOR_ROLES.has(user.role)), endReason, profileError,
-      retryProfile: () => void meQuery.refetch(), login, register, logout,
+      retryProfile: () => void meQuery.refetch(), login, startRegistration, resendRegistrationCode, completeRegistration, logout,
     };
-  }, [session, meQuery, endReason, login, register, logout]);
+  }, [session, meQuery, endReason, login, startRegistration, resendRegistrationCode, completeRegistration, logout]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

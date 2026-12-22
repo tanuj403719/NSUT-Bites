@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -35,6 +35,12 @@ class Settings(BaseSettings):
     SWIGGY_ADDRESS_CACHE_SECONDS: float = Field(default=300.0, ge=0)
     # When True, Swiggy step timings (milliseconds and step names only, never data) are logged and kept in memory.
     SWIGGY_TIMING_LOGS: bool = False
+    # Rate limits (Task 09B). After Swiggy answers 429 (or the MCP equivalent), NSUT Bites stops calling Swiggy
+    # for a while. Swiggy's Retry-After is used when sent, otherwise the default; the wait is always kept between
+    # SWIGGY_RATE_LIMIT_MIN_COOLDOWN_SECONDS and the max. These are OUR waits, not Swiggy quotas (none are published).
+    SWIGGY_RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS: int = Field(default=120, ge=1, le=3600)
+    SWIGGY_RATE_LIMIT_MIN_COOLDOWN_SECONDS: int = Field(default=15, ge=1, le=3600)
+    SWIGGY_RATE_LIMIT_MAX_COOLDOWN_SECONDS: int = Field(default=1800, ge=1, le=3600)
 
     # Campus Finds. The fingerprint secret has no default on purpose: it must come from .env.
     # It is used to make HMAC fingerprints of purchases, so raw Swiggy order ids are never stored.
@@ -50,6 +56,46 @@ class Settings(BaseSettings):
     # Hypothetical consolidated delivery cost for one Campus Drop, in paise (6000 = Rs 60), used when an operator
     # does not give one. It is a SIMULATION assumption only: not a Swiggy quote or an actual delivery charge.
     CAMPUS_DROP_DEFAULT_DELIVERY_FEE_PAISE: int = Field(default=6000, ge=0, le=100_000)
+
+    # Email verification for new accounts (Task 09B). Without EMAIL_OTP_SECRET and SMTP settings the app still
+    # starts and existing accounts can log in, but new registrations are refused (503) instead of faked.
+    # Secret for keyed HMAC digests of one-time codes (codes are never stored in plain text). At least 32 chars.
+    EMAIL_OTP_SECRET: SecretStr | None = Field(default=None, min_length=32)
+    OTP_EXPIRY_MINUTES: int = Field(default=10, ge=1, le=60)
+    # Wrong codes allowed per sign-up attempt before it is locked (a resend never resets this).
+    OTP_MAX_ATTEMPTS: int = Field(default=5, ge=1, le=20)
+    OTP_RESEND_COOLDOWN_SECONDS: int = Field(default=60, ge=10, le=3600)
+    # Codes one sign-up attempt may send in total (the first one plus resends).
+    OTP_MAX_SENDS_PER_CHALLENGE: int = Field(default=5, ge=1, le=20)
+    # A sign-up attempt is deleted this long after it started, used or not (cleanup of expired challenges).
+    OTP_CHALLENGE_LIFETIME_MINUTES: int = Field(default=60, ge=5, le=24 * 60)
+    # Abuse limits over a sliding window, kept in the database so restarts and concurrency cannot reset them.
+    OTP_RATE_WINDOW_MINUTES: int = Field(default=60, ge=1, le=24 * 60)
+    OTP_SENDS_PER_EMAIL_PER_WINDOW: int = Field(default=5, ge=1)
+    OTP_SENDS_PER_IP_PER_WINDOW: int = Field(default=20, ge=1)
+    OTP_FAILED_VERIFIES_PER_EMAIL_PER_WINDOW: int = Field(default=10, ge=1)
+    OTP_FAILED_VERIFIES_PER_IP_PER_WINDOW: int = Field(default=30, ge=1)
+    # Legacy accounts made before email verification existed are NOT marked verified. False keeps them able to
+    # log in (their profile shows "not verified"); True refuses login until the email is verified.
+    REQUIRE_VERIFIED_EMAIL_FOR_LOGIN: bool = False
+
+    # Outgoing email (SMTP). Never hardcode these: they come from backend/.env only.
+    SMTP_HOST: str | None = None
+    SMTP_PORT: int = Field(default=587, ge=1, le=65535)
+    SMTP_USERNAME: str | None = None
+    SMTP_PASSWORD: SecretStr | None = None
+    SMTP_FROM_EMAIL: str | None = None
+    # "starttls" (usually port 587) or "ssl" (implicit TLS, usually port 465). Plain-text SMTP is not offered.
+    SMTP_SECURITY: Literal["starttls", "ssl"] = "starttls"
+    SMTP_TIMEOUT_SECONDS: float = Field(default=15.0, gt=0, le=120)
+
+    # Treats an empty value in .env (for example "SMTP_HOST=") as "not set", so the app still starts.
+    @field_validator("EMAIL_OTP_SECRET", "SMTP_HOST", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_FROM_EMAIL", mode="before")
+    @classmethod
+    def empty_means_unset(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     model_config = SettingsConfigDict(
         env_file=Path(__file__).resolve().parents[2] / ".env",

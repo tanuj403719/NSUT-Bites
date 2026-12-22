@@ -7,6 +7,7 @@ from app.exceptions.auth_exceptions import (
     CampusInactiveError,
     CampusNotFoundError,
     EmailAlreadyRegisteredError,
+    EmailNotVerifiedError,
     InvalidCredentialsError,
 )
 from app.models.user import User
@@ -34,6 +35,8 @@ class AuthService:
         self.campus_repository = CampusRepository(db)
 
     # Creates a new student account and returns its safe public data.
+    # Since Task 09B NO API route calls this: accounts are created only by RegistrationService after a
+    # verified email code. It is kept for trusted local scripts and tests that build fixture users.
     def register_student(self, data: RegisterRequest) -> UserResponse:
         email = normalize_email(data.email)
 
@@ -69,6 +72,8 @@ class AuthService:
         return UserResponse.model_validate(user)
 
     # Checks email and password and returns an access token if they are correct.
+    # Legacy accounts (made before email verification) keep logging in unless REQUIRE_VERIFIED_EMAIL_FOR_LOGIN
+    # is on; they are never marked verified automatically. New accounts are always verified at creation.
     def login(self, data: LoginRequest) -> TokenResponse:
         user = self.user_repository.get_by_email(normalize_email(data.email))
 
@@ -78,6 +83,8 @@ class AuthService:
 
         if user is None or not password_is_correct or not user.is_active:
             raise InvalidCredentialsError()
+        if settings.REQUIRE_VERIFIED_EMAIL_FOR_LOGIN and not user.is_email_verified:
+            raise EmailNotVerifiedError()
 
         return TokenResponse(
             access_token=create_access_token(user.id),

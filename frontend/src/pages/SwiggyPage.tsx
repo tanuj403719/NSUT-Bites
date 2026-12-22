@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { CircleCheck, ExternalLink, Link2, ShieldCheck, Unlink } from "lucide-react";
+import { CircleCheck, ExternalLink, Hourglass, Link2, ShieldCheck, Unlink } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ErrorState } from "@/components/feedback/ErrorState";
@@ -10,10 +10,12 @@ import { Skeleton } from "@/components/ui/Skeleton";
 import { Spinner } from "@/components/ui/Spinner";
 import { Tag } from "@/components/ui/Tag";
 import { queryKeys } from "@/config/queryKeys";
+import { useSwiggyCooldown } from "@/hooks/useSwiggyCooldown";
 import { useSwiggyStatus } from "@/hooks/useSwiggyStatus";
 import { disconnectSwiggy, startSwiggyConnection } from "@/services/swiggyService";
 import { toApiError } from "@/utils/errors";
 import { clearSwiggyDataCaches } from "@/utils/swiggyCache";
+import { formatCountdown } from "@/utils/time";
 
 const MAX_WAIT_SECONDS = 300;
 
@@ -32,6 +34,8 @@ export function SwiggyPage() {
   const finished = freshState === "connected" || freshState === "failed" || freshState === "expired";
   const waiting = attempt !== null && !timedOut && !finished;
   const status = useSwiggyStatus(waiting);
+  // Seconds left in the Swiggy rate-limit pause. The backend refuses reconnects meanwhile; the button says so.
+  const cooldownLeft = useSwiggyCooldown();
 
   const connect = useMutation({
     mutationFn: startSwiggyConnection,
@@ -92,6 +96,15 @@ export function SwiggyPage() {
         <ErrorState error={toApiError(status.error)} onRetry={() => void status.refetch()} />
       ) : (
         <section className="rounded-[var(--radius-card)] bg-surface p-5 shadow-[var(--shadow-card)] sm:p-6" aria-live="polite">
+          {cooldownLeft > 0 ? (
+            <p role="status" className="mb-4 flex items-start gap-2.5 rounded-[var(--radius-control)] bg-amber-tint px-4 py-3 text-sm text-amber">
+              <Hourglass className="mt-0.5 size-4 shrink-0" aria-hidden />
+              <span>
+                <span className="font-semibold">Swiggy is limiting requests.</span> NSUT Bites has paused Swiggy calls and reconnecting for{" "}
+                <span className="font-semibold tabular-nums">{formatCountdown(cooldownLeft)}</span>. Swiggy doesn't say exactly when its limit resets.
+              </span>
+            </p>
+          ) : null}
           {state === "connected" ? (
             <div className="flex flex-col gap-4">
               <div className="flex items-center gap-3">
@@ -130,8 +143,10 @@ export function SwiggyPage() {
                 </div>
                 {state === "expired" ? <Tag tone="amber">Expired</Tag> : null}
               </div>
-              <Button size="lg" className="w-full sm:w-fit" loading={connect.isPending} loadingText="Opening Swiggy…" onClick={() => connect.mutate()}>
-                {state === "expired" || state === "failed" ? "Reconnect Swiggy" : "Connect Swiggy"} <ExternalLink className="size-4" aria-hidden />
+              <Button size="lg" className="w-full sm:w-fit" loading={connect.isPending} loadingText="Opening Swiggy…" disabled={cooldownLeft > 0} onClick={() => connect.mutate()}>
+                {cooldownLeft > 0
+                  ? <>Wait {formatCountdown(cooldownLeft)}</>
+                  : <>{state === "expired" || state === "failed" ? "Reconnect Swiggy" : "Connect Swiggy"} <ExternalLink className="size-4" aria-hidden /></>}
               </Button>
             </div>
           )}
